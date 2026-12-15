@@ -17,6 +17,7 @@ import torch
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.attention.lod.reservation import LoDReservation
 from vllm.v1.kv_cache_layout import (
     _DIM_B,
     _DIM_L,
@@ -213,6 +214,11 @@ class KVCacheSpec:
 
     page_size_padded: int | None = field(default=None, kw_only=True)
     """The page size in bytes, if larger than its content."""
+
+    # Planner-only side storage; it cannot split native layout/cache groups.
+    lod_reservation: LoDReservation | None = field(
+        default=None, kw_only=True, compare=False
+    )
 
     def __post_init__(self):
         alignment = self.block_stride_alignment

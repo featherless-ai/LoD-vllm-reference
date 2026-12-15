@@ -487,7 +487,12 @@ class TritonAttentionImpl(AttentionImpl):
             set_triton_ptr_range(kv_cache, self._k_scale_cache, self._v_scale_cache)
 
     def fused_output_quant_supported(self, quant_key: QuantKey):
-        return quant_key == kFp8StaticTensorSym
+        # LoD writes floating output and cannot participate in attention+FP8
+        # output fusion. The layer marks this before compilation passes run.
+        return (
+            not getattr(self, "_full_attn_lod_enabled", False)
+            and quant_key == kFp8StaticTensorSym
+        )
 
     def __init__(
         self,
@@ -666,6 +671,14 @@ class TritonAttentionImpl(AttentionImpl):
                 attn_metadata,
                 layer,
             )
+
+        # Native KV writes have already completed on the consumer stream.
+        # LoD uses the same parent table/cache and the caller's output buffer.
+        lod = getattr(layer, "full_attn_lod", None)
+        if lod is not None:
+            if output_scale is not None:
+                raise NotImplementedError("Full LoD does not support quantized output")
+            return lod.forward(layer, query, kv_cache, attn_metadata, output)
 
         # KV cache arrives in logical (B, H, N, 2*hs) order.
         # Per-token-head quantized KV cache: handled by the core unified

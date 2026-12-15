@@ -305,6 +305,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and self.speculative_config.speculator_config.prefer_dense_token_history
         )
 
+        # Centroid history needs request identity and immutable prefix metadata.
+        # Keep the initial v2 contract to unsplit, non-speculative batches; draft
+        # and context-parallel metadata require separate ownership qualification.
+        enable_lod_generations = any(
+            lod.enabled and lod.centroid_enabled
+            for lod in (
+                vllm_config.attention_config.sparse_lod,
+                vllm_config.attention_config.full_attn_lod,
+            )
+        )
+        if enable_lod_generations and (
+            self.speculative_config is not None
+            or vllm_config.parallel_config.prefill_context_parallel_size > 1
+            or vllm_config.parallel_config.decode_context_parallel_size > 1
+            or vllm_config.parallel_config.use_ubatching
+        ):
+            raise NotImplementedError(
+                "V2 centroid LoD requires unsplit non-speculative batches"
+            )
+
         # General request states.
         self.req_states = RequestState(
             max_num_reqs=self.max_num_reqs,
@@ -315,6 +335,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             device=self.device,
             num_prefill_lookahead=num_prefill_lookahead,
             use_dense_all_token_ids=use_dense_all_token_ids,
+            enable_lod_generations=enable_lod_generations,
         )
 
         # Speculative decoding.
@@ -351,6 +372,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             max_num_reqs=self.max_num_reqs,
             max_num_tokens=self.max_num_tokens,
             device=self.device,
+            enable_lod_generations=enable_lod_generations,
         )
         self.fast_prefill: FastPrefillHelper | None = None
         if self.use_pp:
@@ -1608,6 +1630,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.input_buffers.positions,
             self.input_buffers.seq_lens,
         )
+        self.input_buffers.prepare_lod_metadata(
+            self.req_states.lod_generations.gpu
+            if self.req_states.lod_generations is not None
+            else None,
+            idx_mapping,
+        )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
 
         # Some input token ids are directly read from the last sampled tokens
@@ -1652,6 +1680,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             prompt_lens = self.req_states.prompt_len.gpu[idx_mapping]
 
         input_batch = InputBatch(
+            lod_generations=self.input_buffers.lod_generations,
+            lod_committed_lens=self.input_buffers.lod_committed_lens,
             req_ids=req_ids,
             num_reqs=num_reqs,
             num_reqs_after_padding=num_reqs_padded,

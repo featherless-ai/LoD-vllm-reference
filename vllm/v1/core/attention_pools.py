@@ -369,6 +369,7 @@ def plan_cache(
     groups: list[KVCacheGroup],
     budget: int,
     reference_slots: int | None = None,
+    lod_reservations: dict[str, object] | None = None,
 ) -> KVCacheConfig:
     """Right-fit demand-proportional capacities using exact integer arithmetic.
 
@@ -383,7 +384,24 @@ def plan_cache(
     required = demands(config, groups)
     if not required or min(required) <= 0:
         raise ValueError("Independent attention pools need nonempty positive demands")
-    costs = [g.page_size_bytes for g in groups]
+    fixed = (
+        sum(r.fixed_bytes for r in lod_reservations.values()) if lod_reservations else 0
+    )
+    budget = budget - fixed
+
+    def _side_block_bytes(g: KVCacheGroup) -> int:
+        if not lod_reservations:
+            return 0
+        total = 0
+        for name in g.layer_names:
+            if name not in lod_reservations:
+                continue
+            r = lod_reservations[name]
+            basis = r.allocation_block_size or g.block_size
+            total += (r.bytes_per_block * g.block_size + basis - 1) // basis
+        return total
+
+    costs = [g.page_size_bytes + _side_block_bytes(g) for g in groups]
     maximum = max(required)
 
     def counts(n: int) -> list[int]:

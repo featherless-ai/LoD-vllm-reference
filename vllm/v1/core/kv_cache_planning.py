@@ -1406,6 +1406,28 @@ def get_kv_cache_configs(
     # If original_max_model_len was -1, automatically
     # determine the maximum model length that fits in available GPU memory.
     # We use per-worker projected groups to account for PP sharding.
+    lod_reservations = [
+        {
+            name: lc.spec.lod_reservation
+            for name, lc in worker_spec.items()
+            if lc.spec.lod_reservation is not None
+        }
+        for worker_spec in layer_configs
+    ]
+    if any(lod_reservations) and not getattr(
+        vllm_config.cache_config, "enable_independent_attention_pools", False
+    ):
+        raise ValueError("LoD attention requires --enable-independent-attention-pools")
+    layer_configs = [
+        {
+            name: replace(lc, spec=replace(lc.spec, lod_reservation=None))
+            if lc.spec.lod_reservation is not None
+            else lc
+            for name, lc in worker_spec.items()
+        }
+        for worker_spec in layer_configs
+    ]
+
     projected_groups_per_worker = [
         _project_kv_cache_groups_to_worker(global_kv_cache_groups, worker_spec)
         for worker_spec in layer_configs
@@ -1421,13 +1443,23 @@ def get_kv_cache_configs(
                 "Independent attention pools require identical groups on every TP rank"
             )
         configs = [
-            plan_cache(vllm_config, groups, budget)
-            for groups, budget in zip(projected_groups_per_worker, available_memory)
+            plan_cache(vllm_config, groups, budget, lod_reservations=res)
+            for groups, budget, res in zip(
+                projected_groups_per_worker, available_memory, lod_reservations
+            )
         ]
         reference_slots = min(cfg.num_blocks - 1 for cfg in configs)
         kv_cache_configs = [
-            plan_cache(vllm_config, groups, budget, reference_slots)
-            for groups, budget in zip(projected_groups_per_worker, available_memory)
+            plan_cache(
+                vllm_config,
+                groups,
+                budget,
+                reference_slots,
+                lod_reservations=res,
+            )
+            for groups, budget, res in zip(
+                projected_groups_per_worker, available_memory, lod_reservations
+            )
         ]
         for kv_cache_config in kv_cache_configs:
             kv_cache_config.kv_tp_replicas = kv_cache_groups_tp_replicas(
@@ -1576,8 +1608,15 @@ def get_global_kv_cache_groups(
     # different layer names, and different TP ranks of the same PP stage should
     # have the same KV cache spec.
     merged_layer_configs: dict[str, KVCacheLayerConfig] = {}
+    has_lod_reservations = False
     for layer_configs_one_worker in layer_configs:
         for layer_name, layer_config in layer_configs_one_worker.items():
+            if layer_config.spec.lod_reservation is not None:
+                has_lod_reservations = True
+                layer_config = replace(
+                    layer_config,
+                    spec=replace(layer_config.spec, lod_reservation=None),
+                )
             if layer_name not in merged_layer_configs:
                 merged_layer_configs[layer_name] = layer_config
             else:
@@ -1585,6 +1624,10 @@ def get_global_kv_cache_groups(
                     "The KV cache configs for the same layer are different "
                     "across workers. This is not supported yet."
                 )
+    if has_lod_reservations and not getattr(
+        vllm_config.cache_config, "enable_independent_attention_pools", False
+    ):
+        raise ValueError("LoD attention requires --enable-independent-attention-pools")
 
     # When speculating with more than 1 speculative module (e.g. multi-layered MTP)
     # tag every sliding window with how many extra tokens to retain in the window.

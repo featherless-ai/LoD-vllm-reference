@@ -215,6 +215,18 @@ def _slice_input_batch(
             if input_batch.prompt_lens is None
             else input_batch.prompt_lens[req_start:req_stop]
         ),
+        # A split request keeps its parent's pre-query admission boundary;
+        # preceding ubatch query tokens are not necessarily committed KV.
+        lod_generations=(
+            None
+            if input_batch.lod_generations is None
+            else input_batch.lod_generations[req_start:req_stop]
+        ),
+        lod_committed_lens=(
+            None
+            if input_batch.lod_committed_lens is None
+            else input_batch.lod_committed_lens[req_start:req_stop]
+        ),
         max_seq_len_np=None,
         fast_prefill=None,
     )

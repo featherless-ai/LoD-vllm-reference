@@ -21,7 +21,13 @@ if TYPE_CHECKING:
 
 
 class InputBuffers:
-    def __init__(self, max_num_reqs: int, max_num_tokens: int, device: torch.device):
+    def __init__(
+        self,
+        max_num_reqs: int,
+        max_num_tokens: int,
+        device: torch.device,
+        enable_lod_generations: bool = False,
+    ):
         self.max_num_reqs = max_num_reqs
         self.max_num_tokens = max_num_tokens
         self.device = device
@@ -37,6 +43,64 @@ class InputBuffers:
         self.dcp_local_seq_lens = torch.zeros(
             max_num_reqs, dtype=torch.int32, device=device
         )
+        # Fixed batch-row views of persistent request epochs and committed KV.
+        # Disabled LoD allocates neither workspace.
+        self.lod_generations = (
+            torch.full((max_num_reqs,), -1, device=device, dtype=torch.int64)
+            if enable_lod_generations
+            else None
+        )
+        self.lod_committed_lens = (
+            torch.zeros(max_num_reqs, device=device, dtype=torch.int32)
+            if enable_lod_generations
+            else None
+        )
+
+    def prepare_lod_metadata(self, slot_generations, idx_mapping):
+        """Gather current row identities after GPU sequence lengths are corrected.
+
+        Use the existing staged request writes and GPU batch mapping, not CPU
+        optimistic lengths or a second scheduler table. All addresses are fixed.
+        """
+        if self.lod_generations is None:
+            return
+        if slot_generations is None:
+            raise ValueError("LoD v2 metadata requires request-slot epochs")
+        _prepare_lod_metadata[(triton.cdiv(self.max_num_reqs, 256),)](
+            slot_generations,
+            idx_mapping,
+            self.seq_lens,
+            self.query_start_loc,
+            self.lod_generations,
+            self.lod_committed_lens,
+            idx_mapping.numel(),
+            self.max_num_reqs,
+            256,
+        )
+
+
+@triton.jit(do_not_specialize=["ACTIVE"])
+def _prepare_lod_metadata(
+    SlotEpochs,
+    Mapping,
+    SeqLens,
+    Starts,
+    Epochs,
+    Committed,
+    ACTIVE,
+    CAP: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    row = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    active = row < ACTIVE
+    slot = tl.load(Mapping + row, mask=active, other=-1).to(tl.int64)
+    active &= (slot >= 0) & (slot < CAP)
+    epoch = tl.load(SlotEpochs + slot, mask=active, other=-1)
+    length = tl.load(SeqLens + row, mask=active, other=0)
+    begin = tl.load(Starts + row, mask=active, other=0)
+    end = tl.load(Starts + row + 1, mask=active, other=0)
+    tl.store(Epochs + row, epoch, mask=row < CAP)
+    tl.store(Committed + row, tl.maximum(length - (end - begin), 0), mask=row < CAP)
 
 
 @dataclass(slots=True)
@@ -114,6 +178,8 @@ class InputBatch:
     # a query length this batch's own split does not reach, so attention metadata
     # stays valid for every replay the graph serves.
     max_query_len: int | None = None
+    lod_generations: torch.Tensor | None = None
+    lod_committed_lens: torch.Tensor | None = None
 
     # Arms the KV-sharing fast prefill path for this step. Absent for dummy
     # (cudagraph capture) batches, which run the KV-sharing layers in full.
@@ -208,7 +274,13 @@ class InputBatch:
         seq_lens_cpu_upper_bound = torch.from_numpy(
             np.pad(num_scheduled_tokens, (0, num_reqs_after_padding - num_reqs))
         )
+        if input_buffers.lod_generations is not None:
+            # Dummy/capture slots must never admit synthetic or stale KV.
+            input_buffers.lod_generations.fill_(-1)
+            input_buffers.lod_committed_lens.zero_()
         return cls(
+            lod_generations=input_buffers.lod_generations,
+            lod_committed_lens=input_buffers.lod_committed_lens,
             req_ids=req_ids,
             num_reqs=num_reqs,
             num_reqs_after_padding=num_reqs_after_padding,

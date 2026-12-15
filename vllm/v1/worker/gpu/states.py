@@ -1,9 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import itertools
+
 import numpy as np
 import torch
 
 from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor, UvaBackedTensor
+
+# Epochs survive RequestState recreation in this worker process. Batch ordering
+# may change, but every live request retains a unique identity until re-admission.
+_lod_generation_counter = itertools.count(0)
 
 
 class RequestState:
@@ -17,6 +23,7 @@ class RequestState:
         device: torch.device,
         num_prefill_lookahead: int = 1,
         use_dense_all_token_ids: bool = False,
+        enable_lod_generations: bool = False,
     ):
         self.max_num_reqs = max_num_reqs
         self.max_model_len = max_model_len
@@ -28,6 +35,13 @@ class RequestState:
         self.req_id_to_index: dict[str, int] = {}
         self.index_to_req_id: dict[int, str] = {}
         self.free_indices = list(range(max_num_reqs))
+        self.lod_generations = (
+            StagedWriteTensor(max_num_reqs, dtype=torch.int64, device=device)
+            if enable_lod_generations
+            else None
+        )
+        if self.lod_generations is not None:
+            self.lod_generations.gpu.fill_(-1)
 
         # NOTE(woosuk): This tensor can be extremely large (e.g., several GBs)
         # depending on the configured max_num_reqs and max_model_len.
@@ -97,7 +111,14 @@ class RequestState:
         max_tokens: int,
     ) -> None:
         assert len(self.free_indices) > 0, "No free indices"
+        generation = None
+        if self.lod_generations is not None:
+            generation = next(_lod_generation_counter)
+            if generation > (1 << 63) - 1:
+                raise OverflowError("LoD request generation exhausted int64")
         req_idx = self.free_indices.pop()
+        if generation is not None:
+            self.lod_generations.stage_write_elem(req_idx, generation)
         self.req_id_to_index[req_id] = req_idx
         self.index_to_req_id[req_idx] = req_id
 
@@ -123,6 +144,8 @@ class RequestState:
         self.total_len.apply_write()
         self.all_token_ids.apply_write()
         self.num_computed_tokens.apply_write()
+        if self.lod_generations is not None:
+            self.lod_generations.apply_write()
 
     def remove_request(self, req_id: str) -> int | None:
         """Return the freed slot index, or None if the request was not found."""

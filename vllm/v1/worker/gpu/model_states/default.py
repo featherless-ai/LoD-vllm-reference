@@ -267,6 +267,8 @@ class DefaultModelState(ModelState):
                 input_batch.pcp.dcp_local_seq_lens_cpu_upper_bound
             )
         attn_metadata = build_attn_metadata(
+            lod_generations=input_batch.lod_generations,
+            lod_committed_lens=input_batch.lod_committed_lens,
             attn_groups=attn_groups,
             num_reqs=num_reqs,
             num_tokens=num_tokens,

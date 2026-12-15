@@ -1009,7 +1009,13 @@ class Worker(WorkerBase):
     def extensible_kv_cache_unsupported_reason(self) -> str | None:
         # Every rank must reach the same decision: one that keeps the feature
         # would wait in the block-count all-reduces for one that dropped it.
-        reason = vmm_unavailable_reason(kv_cache_export_handle_types(self.vllm_config))
+        attn_cfg = self.vllm_config.attention_config
+        if attn_cfg.sparse_lod.enabled or attn_cfg.full_attn_lod.enabled:
+            reason: str | None = "LoD side caches size eagerly from profiled KV memory"
+        else:
+            reason = vmm_unavailable_reason(
+                kv_cache_export_handle_types(self.vllm_config)
+            )
         if all_reduce_int(
             get_world_group().cpu_group, int(reason is not None), ReduceOp.MAX
         ):

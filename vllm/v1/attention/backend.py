@@ -493,6 +493,18 @@ class CommonAttentionMetadata:
     this KV cache group, planned by the scheduler. `None` when no row exports
     a checkpoint."""
 
+    lod_generations: torch.Tensor | None = None
+    """GPU int64 row epochs for LoD; negative rows are inactive. Row movement
+    renews epochs rather than transferring centroid state. This does not certify
+    committed KV: admission must separately use corrected computed-prefix lengths.
+    None means the runner does not supply this lifecycle contract. The storage
+    is overwritten each step; consumers retain their own generation history."""
+
+    lod_committed_lens: torch.Tensor | None = None
+    """GPU committed prefix before the entire parent query batch. Preserve this
+    through slicing: a split request's preceding query tokens may be speculative
+    and must not become admissible just because they moved to another ubatch."""
+
     _num_computed_tokens_cache: torch.Tensor | None = None
     _token_to_req_indices_cache: torch.Tensor | None = None
 
@@ -573,6 +585,8 @@ class CommonAttentionMetadata:
                 if self.mamba_prefill_checkpoints is not None
                 else None
             ),
+            lod_generations=maybe_slice_reqs(self.lod_generations),
+            lod_committed_lens=maybe_slice_reqs(self.lod_committed_lens),
         )
 
 

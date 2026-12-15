@@ -486,6 +486,8 @@ def build_attn_metadata(
     ubatch_idx: int = 0,
     fast_prefill: FastPrefillBatchMetadata | None = None,
     req_idx: np.ndarray | None = None,
+    lod_generations: torch.Tensor | None = None,
+    lod_committed_lens: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     seq_lens = seq_lens[:num_reqs]
     if rswa_prefix_lens is not None and rswa_prefix_lens.shape[0] < num_reqs:
@@ -539,6 +541,13 @@ def build_attn_metadata(
                 max_logits_per_req=fast_prefill.max_logits_per_req,
             )
         common_attn_metadata = CommonAttentionMetadata(
+            # These are views of stable input buffers, not optimistic CPU lengths.
+            lod_generations=lod_generations[:num_reqs]
+            if lod_generations is not None
+            else None,
+            lod_committed_lens=lod_committed_lens[:num_reqs]
+            if lod_committed_lens is not None
+            else None,
             query_start_loc=query_start_loc_gpu,
             query_start_loc_cpu=query_start_loc_cpu,
             seq_lens=seq_lens,

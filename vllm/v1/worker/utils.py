@@ -971,6 +971,16 @@ def clear_layer_kv_caches(layers: Iterable[Any]) -> None:
             continue
         kv_cache = layer.kv_cache
         layer.kv_cache = torch.tensor([]) if isinstance(kv_cache, torch.Tensor) else []
+        # LoD holds native views as well as side buffers. Release both when
+        # the model survives its runner, otherwise the native pool stays live.
+        lod = getattr(layer, "full_attn_lod", None)
+        if lod is not None:
+            lod.unbind()
+        # Sparse layers retain profiled request buffers, but release any
+        # separately reserved physical LoD state associated with this pool.
+        unbind_lod = getattr(layer, "unbind_lod_cache", None)
+        if unbind_lod is not None:
+            unbind_lod()
         # Clean up quantized KV cache scale views
         # (int8_per_token_head, fp8_per_token_head)
         if hasattr(layer, "impl"):

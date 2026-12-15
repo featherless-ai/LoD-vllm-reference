@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import fnmatch
+import math
+import re
 from dataclasses import field
 from typing import Any, Literal
 
@@ -12,6 +15,582 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 IndexerKVDType = Literal["auto", "bf16", "fp8", "mxfp4", "nvfp4"]
 MiniMaxM3MSADecodeBackend = Literal["triton", "cutlass"]
+LoDSummaryDType = Literal["bf16", "fp32"]
+LoDCachePolicy = Literal["rebuild", "cache"]
+LoDRefinementMode = Literal["token", "page", "none"]
+LoDKeyScaling = Literal["rms", "mean"]
+LoDResidualKeyScaling = Literal["mean", "rms", "none"]
+LoDRoutingMode = Literal["topk", "threshold"]
+LoDThresholdRule = Literal["region", "entry"]
+LoDCentroidAssignmentMode = Literal["dot", "cosine", "coherence"]
+
+
+def _extract_lod_layer_index(layer_name: str) -> int | None:
+    """Extract numeric transformer layer index from a vLLM layer prefix."""
+    if not layer_name:
+        return None
+    parts = layer_name.split(".")
+    for idx, part in enumerate(parts):
+        if part == "layers" and idx + 1 < len(parts) and parts[idx + 1].isdigit():
+            return int(parts[idx + 1])
+    # Other numeric segments can be tensor-parallel ranks or MTP indices.
+    # Nonstandard prefixes must supply layer_idx explicitly.
+    return None
+
+
+@config
+class LoDConfigBase:
+    """Base Level-of-Detail (LoD) configuration shared by sparse and full attention."""
+
+    enabled: bool = False
+    """Master switch for this LoD subsystem."""
+
+    layers: list[int] | str | None = None
+    """Optional layer filter: list of integer layer indices (e.g. [5, 11, 17]),
+    glob/regex pattern on layer name, or None for all eligible layers."""
+
+    exclude_first_k_layers: int = 0
+    """Exempt the first K layers (layer_idx < K) so they remain exact."""
+
+    exclude_last_k_layers: int = 0
+    """Exempt the last K layers (layer_idx >= total_layers - K) so they remain exact."""
+
+    summary_dtype: LoDSummaryDType = "bf16"
+    """Storage dtype for Tier 1, Tier 2, and Centroid summaries ('bf16' or 'fp32')."""
+
+    rms_scale_max: float | None = None
+    """Optional upper clamp on the RMS rescale factor (None = unclamped)."""
+
+    page_enabled: bool = True
+    """Enable Tier 1 contiguous page summaries."""
+
+    page_size: int = 64
+    """Tokens per Tier 1 page (16, 32, 64, 128). Must divide parent block_size."""
+
+    page_cache_policy: LoDCachePolicy = "rebuild"
+    """Cache policy for Tier 1 pages ('rebuild' for request-local workspace,
+    'cache' for block-aligned side cache)."""
+
+    chunk_enabled: bool = False
+    """Enable Tier 2 chunk summaries over Tier 1 pages or Tier 0 tokens."""
+
+    chunk_size: int = 128
+    """Tokens per Tier 2 chunk (must be a multiple of page_size)."""
+
+    chunk_cache_policy: LoDCachePolicy = "rebuild"
+    """Cache policy for Tier 2 chunks ('rebuild' or 'cache')."""
+
+    centroid_enabled: bool = False
+    """Enable dynamic novelty-seeded centroids."""
+
+    centroid_cache_policy: LoDCachePolicy = "rebuild"
+    """Centroid policy: rebuild or cache periodic state snapshots."""
+
+    centroid_snapshot_blocks: int = 16
+    """Block interval between full centroid state snapshots under 'cache'."""
+
+    centroid_update_tokens: int = 128
+    """Token interval at which new pages/chunks are merged into centroids."""
+
+    route_count: int | None = None
+    """Top centroids per query/KV head; None derives this from page_size."""
+
+    centroid_min_count: int | None = None
+    """Minimum centroid capacity (auto-derived from page_size if None)."""
+
+    centroid_growth_factor: float | None = None
+    """sqrt(T) centroid target growth factor (auto-derived from page_size if None)."""
+
+    centroid_max_pages: int = 64
+    """Maximum posting-list capacity (in blocks/pages) per centroid."""
+
+    centroid_assignment_mode: LoDCentroidAssignmentMode = "dot"
+    """Centroid similarity geometry for novelty seeding and assignment:
+    'dot' (legacy inner product), 'cosine' (Paper §3.2 non-QK-norm directional),
+    or 'coherence' (Paper §3.2 Eq. 10 QK-norm cos(k, k_bar) * rho_r)."""
+
+    routing_population_weight: bool = False
+    """Add +log(count) population weight to top-k routing scores (Paper §2.3)."""
+
+    centroid_refinement_cap: int | None = None
+    """Optional population cap B (Paper §2.4/§3.1, e.g. 1024): regions with
+    count > B remain closed coarse summaries and are excluded from opening."""
+
+    routing_mode: LoDRoutingMode = "topk"
+    """Outer region/centroid selection policy ('topk' or Appendix A.6 'threshold')."""
+
+    prefill_routing_mode: LoDRoutingMode | None = None
+    """Optional prefill override for routing_mode (None inherits routing_mode).
+    Safe to mix with a different decode_routing_mode because native KV cache and
+    summary caches are layout-identical across both modes."""
+
+    decode_routing_mode: LoDRoutingMode | None = None
+    """Optional decode override for routing_mode (None inherits routing_mode).
+    Safe to mix with a different prefill_routing_mode because native KV cache and
+    summary caches are layout-identical across both modes."""
+
+    threshold_rule: LoDThresholdRule = "entry"
+    """Outer region threshold scaling rule when routing_mode='threshold':
+    'entry' uses Appendix A.6 O(sqrt(n)) budget pi_r / n_r > 1 / (b * sqrt(n)),
+    'region' uses equal-region scaling pi_r > c / N_regions."""
+
+    region_threshold: float = 64.0
+    """Outer threshold parameter (b for 'entry' rule, c for 'region' rule;
+    default 64.0 is calibrated as b for threshold_rule='entry')."""
+
+    prefill_region_threshold: float | None = None
+    """Optional prefill override for region_threshold (None inherits
+    region_threshold)."""
+
+    normalize_routing_query: bool = False
+    """Optional per-head query RMS normalization for routing logits only
+    (Paper §3.2 Eq. 11; native unnormalized q is still used for attention)."""
+
+    refinement: LoDRefinementMode = "token"
+    """Candidate refinement granularity ('token' for exact 1-token KV scan,
+    'page' for Tier 1 page summary scan, 'none' for direct coarse output)."""
+
+    @field_validator(
+        "page_size",
+        "chunk_size",
+        "centroid_snapshot_blocks",
+        "centroid_update_tokens",
+        "centroid_max_pages",
+        "centroid_refinement_cap",
+        "route_count",
+        "centroid_min_count",
+        "candidate_k",
+        "chunk_candidate_k",
+        "window_chunks",
+        "top_chunks",
+        "top_pages",
+        "adaptive_min_active_tokens",
+        mode="before",
+        check_fields=False,
+    )
+    @classmethod
+    def _positive_integer(cls, value: Any) -> Any:
+        # None is valid only on the optional auto-resolved fields; pydantic
+        # rejects it for all required integer fields after this validator.
+        if value is not None and (type(value) is not int or value <= 0):
+            raise ValueError("LoD counts and sizes must be positive integers")
+        return value
+
+    @field_validator(
+        "exclude_first_k_layers",
+        "exclude_last_k_layers",
+        "sink_tokens",
+        "local_tokens",
+        "min_active_tokens",
+        mode="before",
+        check_fields=False,
+    )
+    @classmethod
+    def _nonnegative_integer(cls, value: Any) -> Any:
+        if type(value) is not int or value < 0:
+            raise ValueError("LoD boundaries must be nonnegative integers")
+        return value
+
+    @field_validator(
+        "rms_scale_max",
+        "centroid_growth_factor",
+        "region_threshold",
+        "prefill_region_threshold",
+        "page_threshold",
+        "prefill_page_threshold",
+        mode="before",
+        check_fields=False,
+    )
+    @classmethod
+    def _numeric_factor(cls, value: Any) -> Any:
+        if value is not None and type(value) not in (int, float):
+            raise ValueError("LoD scaling factors must be numeric, not bool or strings")
+        return value
+
+    @field_validator(
+        "normalize_routing_query",
+        "routing_population_weight",
+        mode="before",
+        check_fields=False,
+    )
+    @classmethod
+    def _boolean_flag(cls, value: Any) -> Any:
+        if type(value) is not bool:
+            raise ValueError("LoD boolean flags must be bool")
+        return value
+
+    @field_validator("layers", mode="before")
+    @classmethod
+    def _validate_layers(cls, value: Any) -> Any:
+        if isinstance(value, list):
+            if any(type(index) is not int or index < 0 for index in value):
+                raise ValueError("LoD layer indices must be nonnegative integers")
+        elif isinstance(value, str):
+            value = value.strip()
+            if not value or value in ("glob:", "regex:"):
+                raise ValueError("LoD layer pattern must not be empty")
+            if value.startswith("regex:"):
+                try:
+                    re.compile(value[len("regex:") :])
+                except re.error as error:
+                    raise ValueError("Invalid LoD layer regex") from error
+        elif value is not None:
+            raise ValueError("LoD layers must be an integer list, pattern or None")
+        return value
+
+    def __post_init__(self) -> None:
+        if self.page_size <= 0 or (self.page_size & (self.page_size - 1)) != 0:
+            raise ValueError(
+                f"LoD page_size must be a positive power of two, got {self.page_size}"
+            )
+        if self.chunk_size <= 0 or (self.chunk_size & (self.chunk_size - 1)) != 0:
+            raise ValueError(
+                f"LoD chunk_size must be a positive power of two, got {self.chunk_size}"
+            )
+        if (
+            self.page_enabled
+            and self.chunk_enabled
+            and (self.chunk_size % self.page_size != 0)
+        ):
+            raise ValueError(
+                f"LoD chunk_size ({self.chunk_size}) must be a multiple of "
+                f"page_size ({self.page_size})"
+            )
+        if self.exclude_first_k_layers < 0 or self.exclude_last_k_layers < 0:
+            raise ValueError(
+                "LoD exclude_first_k_layers and exclude_last_k_layers must be >= 0"
+            )
+        if self.centroid_snapshot_blocks <= 0:
+            raise ValueError("LoD centroid_snapshot_blocks must be positive")
+        if (
+            self.centroid_update_tokens <= 0
+            or (self.centroid_update_tokens & (self.centroid_update_tokens - 1)) != 0
+        ):
+            raise ValueError(
+                "LoD centroid_update_tokens must be a positive power of two"
+            )
+        if self.centroid_max_pages <= 0:
+            raise ValueError("LoD centroid_max_pages must be positive")
+        if self.centroid_assignment_mode not in ("dot", "cosine", "coherence"):
+            raise ValueError(
+                "LoD centroid_assignment_mode must be 'dot', 'cosine', or 'coherence'"
+            )
+        if not isinstance(self.routing_population_weight, bool):
+            raise ValueError("LoD routing_population_weight must be bool")
+        if self.centroid_refinement_cap is not None and (
+            type(self.centroid_refinement_cap) is not int
+            or self.centroid_refinement_cap <= 0
+        ):
+            raise ValueError(
+                "LoD centroid_refinement_cap must be a positive integer or None"
+            )
+        if self.routing_mode not in ("topk", "threshold"):
+            raise ValueError("LoD routing_mode must be 'topk' or 'threshold'")
+        if self.threshold_rule not in ("region", "entry"):
+            raise ValueError("LoD threshold_rule must be 'region' or 'entry'")
+        if not isinstance(self.normalize_routing_query, bool):
+            raise ValueError("LoD normalize_routing_query must be bool")
+        for name, val in (
+            ("region_threshold", self.region_threshold),
+            ("prefill_region_threshold", self.prefill_region_threshold),
+        ):
+            if val is None:
+                continue
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(val)
+                or val <= 0.0
+            ):
+                raise ValueError(f"LoD {name} must be a finite positive float")
+        if self.rms_scale_max is not None and (
+            not math.isfinite(self.rms_scale_max) or self.rms_scale_max < 1.0
+        ):
+            raise ValueError("LoD rms_scale_max must be finite and >= 1.0")
+        if self.centroid_growth_factor is not None and (
+            not math.isfinite(self.centroid_growth_factor)
+            or self.centroid_growth_factor <= 0
+        ):
+            raise ValueError("LoD centroid_growth_factor must be finite and positive")
+        if self.centroid_enabled:
+            unit = (
+                self.chunk_size
+                if self.chunk_enabled
+                else (self.page_size if self.page_enabled else 1)
+            )
+            if self.centroid_update_tokens % unit:
+                raise ValueError("LoD centroid updates must contain whole input units")
+        if self.enabled and not (
+            self.page_enabled or self.chunk_enabled or self.centroid_enabled
+        ):
+            raise ValueError("Enabled LoD requires at least one summary tier")
+        if self.refinement == "page" and not self.page_enabled:
+            raise ValueError("LoD refinement='page' requires page_enabled=True")
+        for attr in ("prefill_routing_mode", "decode_routing_mode"):
+            override = getattr(self, attr)
+            if override is not None and override not in ("topk", "threshold"):
+                raise ValueError(f"Unsupported LoD {attr}={override!r}")
+
+    def resolved_prefill_routing_mode(self) -> LoDRoutingMode:
+        """Return effective routing mode for prefill ('topk' or 'threshold')."""
+        return (
+            self.routing_mode
+            if self.prefill_routing_mode is None
+            else self.prefill_routing_mode
+        )
+
+    def resolved_decode_routing_mode(self) -> LoDRoutingMode:
+        """Return effective routing mode for decode ('topk' or 'threshold')."""
+        return (
+            self.routing_mode
+            if self.decode_routing_mode is None
+            else self.decode_routing_mode
+        )
+
+    @property
+    def uses_threshold(self) -> bool:
+        """True if either prefill or decode uses threshold routing."""
+        return (
+            self.resolved_prefill_routing_mode() == "threshold"
+            or self.resolved_decode_routing_mode() == "threshold"
+        )
+
+    def resolved_route_count(self) -> int:
+        if self.route_count is not None:
+            return int(self.route_count)
+        return 4 if self.page_size <= 32 else 8
+
+    def resolved_centroid_min_count(self) -> int:
+        if self.centroid_min_count is not None:
+            return int(self.centroid_min_count)
+        return 256 if self.page_size <= 32 else 128
+
+    def resolved_centroid_growth_factor(self) -> float:
+        if self.centroid_growth_factor is not None:
+            return float(self.centroid_growth_factor)
+        if self.page_size <= 16:
+            return 4.0
+        if self.page_size <= 64:
+            return 2.0
+        return 1.0
+
+    def is_layer_enabled(
+        self,
+        layer_name: str = "",
+        layer_idx: int | None = None,
+        total_layers: int | None = None,
+    ) -> bool:
+        """Check whether LoD is enabled for the given transformer layer."""
+        if not self.enabled:
+            return False
+        resolved_idx = (
+            layer_idx if layer_idx is not None else _extract_lod_layer_index(layer_name)
+        )
+        if self.exclude_first_k_layers or self.exclude_last_k_layers:
+            if resolved_idx is None:
+                raise ValueError("LoD boundary filtering requires a layer index")
+            if self.exclude_last_k_layers and (
+                total_layers is None or total_layers <= 0
+            ):
+                raise ValueError("LoD last-layer exclusion requires total_layers")
+        if resolved_idx is not None and (
+            resolved_idx < 0
+            or (total_layers is not None and resolved_idx >= total_layers)
+        ):
+            return False
+        if resolved_idx is not None and resolved_idx >= 0:
+            if (
+                self.exclude_first_k_layers > 0
+                and resolved_idx < self.exclude_first_k_layers
+            ):
+                return False
+            if (
+                self.exclude_last_k_layers > 0
+                and total_layers is not None
+                and total_layers > 0
+                and resolved_idx >= (total_layers - self.exclude_last_k_layers)
+            ):
+                return False
+        if self.layers is None:
+            return True
+        if isinstance(self.layers, list):
+            if resolved_idx is None:
+                return False
+            return resolved_idx in self.layers
+        pattern = str(self.layers).strip()
+        if pattern.startswith("glob:"):
+            return fnmatch.fnmatchcase(layer_name, pattern[len("glob:") :])
+        if pattern.startswith("regex:"):
+            return bool(re.search(pattern[len("regex:") :], layer_name))
+        # Support comma-separated integer list in string form (e.g. "5,11,17")
+        tokens = [t.strip() for t in pattern.split(",") if t.strip()]
+        if tokens and all(t.isdigit() for t in tokens):
+            if resolved_idx is None:
+                return False
+            return resolved_idx in {int(t) for t in tokens}
+        if fnmatch.fnmatch(layer_name, pattern):
+            return True
+        try:
+            return bool(re.search(pattern, layer_name))
+        except re.error:
+            return False
+
+    def compile_factors(self) -> CompileFactors:
+        return get_compile_factors(self, set())
+
+
+@config
+class SparseAttLoDConfig(LoDConfigBase):
+    """Level-of-Detail (LoD) configuration for sparse attention / lightning indexers."""
+
+    key_scaling: LoDKeyScaling = "rms"
+    """Scaling applied to summary keys ('rms' restores mean constituent token RMS,
+    'mean' uses plain arithmetic mean)."""
+
+    chunk_candidate_k: int = 64
+    """Top Tier 2 chunks passed to Tier 1 when routing without centroids."""
+
+    candidate_k: int = 32
+    """Number of coarse candidate sparse blocks passed into Stage 2 refinement."""
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.prefill_region_threshold is not None:
+            raise ValueError(
+                "SparseAttLoDConfig does not yet wire prefill_region_threshold; "
+                "set region_threshold instead"
+            )
+        if self.candidate_k <= 0:
+            raise ValueError("SparseAttLoDConfig candidate_k must be positive")
+        if self.chunk_candidate_k <= 0:
+            raise ValueError("SparseAttLoDConfig chunk_candidate_k must be positive")
+
+
+@config
+class FullAttLoDConfig(LoDConfigBase):
+    """Level-of-Detail configuration for dense, GQA and MLA attention."""
+
+    rms_scale_max: float | None = 2.5
+    """Upper clamp on the RMS rescale factor (default 2.5 for full attention)."""
+
+    page_size: int = 16
+    """Tokens per Tier 1 page (default 16 for full attention)."""
+
+    page_cache_policy: LoDCachePolicy = "cache"
+    """Cache policy for Tier 1 pages (default 'cache' indexed by physical block_id)."""
+
+    chunk_enabled: bool = True
+    """Enable Tier 2 chunk summaries over Tier 1 pages by default."""
+
+    chunk_size: int = 64
+    """Tokens per Tier 2 chunk (default 64 = 4 pages of 16 tokens)."""
+
+    chunk_cache_policy: LoDCachePolicy = "cache"
+    """Cache policy for Tier 2 chunks (default 'cache' keyed by chunk leader block)."""
+
+    routing_key_scaling: LoDKeyScaling = "rms"
+    """Key scaling used when scoring summaries for Top-K routing ('rms' or 'mean')."""
+
+    residual_key_scaling: LoDResidualKeyScaling = "mean"
+    """How unselected background summaries are folded into online softmax:
+    'mean' uses q·k_mean + ln(|p|), 'rms' uses (q·k_mean)*rms_scale + ln(|p|),
+    'none' drops unselected summaries."""
+
+    window_chunks: int = 16
+    """Tier 2 chunks per super-tile window (16 * 64 = 1024 tokens)."""
+
+    top_chunks: int = 4
+    """Number of winning Tier 2 chunks opened per super-tile window."""
+
+    top_pages: int = 2
+    """Number of winning Tier 1 pages opened for exact token attention per window."""
+
+    sink_tokens: int = 256
+    """Leading tokens ([0, sink_tokens)) always attended at exact 1-token resolution."""
+
+    local_tokens: int = 1024
+    """Trailing local window tokens always attended at exact 1-token resolution."""
+
+    min_active_tokens: int = 4096
+    """Minimum sequence length before distant LoD activates."""
+
+    page_routing_mode: LoDRoutingMode = "threshold"
+    """Tier-1 page selection policy inside opened subchunks under 'threshold'
+    ('threshold' normalizes page proxy weights within each 4-page subchunk against
+    page_threshold / 4 with independent per-query-row frontiers; 'topk' falls back
+    to tile-shared top_pages ranking per super-tile)."""
+
+    page_threshold: float = 0.5
+    """Within-subchunk Tier-1 page threshold c_page (opens p_{p|r} > c_page / 4)."""
+
+    prefill_page_threshold: float | None = None
+    """Optional 2D prefill override (q_len > 16) for page_threshold per sequence
+    (None inherits page_threshold)."""
+
+    adaptive_min_active_tokens: int | None = None
+    """Optional causal-prefix cutoff (evaluated per query tile) at or below which
+    queries execute 'topk' routing before transitioning to 'threshold' routing
+    (None = min_active_tokens)."""
+
+    reserve_kv_memory: bool = True
+    """Reserve LoD side-cache bytes per block in the KV cache planner."""
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.window_chunks <= 0 or self.top_chunks <= 0 or self.top_pages <= 0:
+            raise ValueError(
+                "FullAttLoDConfig window and top-k counts must be positive"
+            )
+        if self.top_chunks > self.window_chunks:
+            raise ValueError("FullAttLoDConfig top_chunks cannot exceed window_chunks")
+        if (
+            self.page_enabled
+            and self.chunk_enabled
+            and (self.top_pages > self.top_chunks * (self.chunk_size // self.page_size))
+        ):
+            raise ValueError("FullAttLoDConfig top_pages exceeds opened chunk capacity")
+        if self.sink_tokens < 0 or self.local_tokens < 0 or self.min_active_tokens < 0:
+            raise ValueError(
+                "FullAttLoDConfig token window bounds must be non-negative"
+            )
+        if self.page_routing_mode not in ("topk", "threshold"):
+            raise ValueError(
+                "FullAttLoDConfig page_routing_mode must be 'topk' or 'threshold'"
+            )
+        for name, val in (
+            ("page_threshold", self.page_threshold),
+            ("prefill_page_threshold", self.prefill_page_threshold),
+        ):
+            if val is None:
+                continue
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(val)
+                or val <= 0.0
+            ):
+                raise ValueError(
+                    f"FullAttLoDConfig {name} must be a finite positive float"
+                )
+        for name, val in (
+            ("page_threshold", self.page_threshold),
+            ("prefill_page_threshold", self.prefill_page_threshold),
+        ):
+            if val is not None and val > 4.0:
+                raise ValueError(
+                    f"FullAttLoDConfig {name} must be <= 4.0 "
+                    "(within-subchunk p_{p|r} > c_page / 4)"
+                )
+        if self.adaptive_min_active_tokens is not None and (
+            isinstance(self.adaptive_min_active_tokens, bool)
+            or not isinstance(self.adaptive_min_active_tokens, int)
+            or self.adaptive_min_active_tokens < self.min_active_tokens
+            or self.adaptive_min_active_tokens % 16 != 0
+        ):
+            raise ValueError(
+                "FullAttLoDConfig adaptive_min_active_tokens must be a "
+                "16-token-aligned integer >= min_active_tokens"
+            )
 
 
 @config
@@ -240,6 +819,12 @@ class AttentionConfig:
     Must be a multiple of 16 and divisible by flex_attn_block_n.
     If None, uses the KV cache block size for paged KV attention and 128
     for encoder-only attention."""
+
+    sparse_lod: SparseAttLoDConfig = field(default_factory=SparseAttLoDConfig)
+    """Level-of-Detail (LoD) configuration for sparse attention / lightning indexers."""
+
+    full_attn_lod: FullAttLoDConfig = field(default_factory=FullAttLoDConfig)
+    """Level-of-Detail configuration for dense, GQA and MLA full attention."""
 
     def __post_init__(self) -> None:
         msa_aliases: dict[AttentionBackendEnum, MiniMaxM3MSADecodeBackend] = {

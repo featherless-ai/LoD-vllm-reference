@@ -476,6 +476,141 @@ class Attention(nn.Module, AttentionLayerBase):
         self.backend = AttentionBackendEnum[self.attn_backend.get_name()]
         self.dtype = dtype
 
+        # LoD owns only side storage; cache allocation and native KV writes stay
+        # with this attention layer. Non-global and draft layers retain exact
+        # attention.
+        self.full_attn_lod = None
+        lod = vllm_config.attention_config.full_attn_lod
+        total_layers = getattr(
+            getattr(vllm_config.model_config, "hf_text_config", None),
+            "num_hidden_layers",
+            None,
+        )
+        spec_cfg = getattr(vllm_config, "speculative_config", None)
+        is_draft = (
+            getattr(self, "is_draft_layer", False)
+            or bool(getattr(vllm_config.attention_config, "use_non_causal", False))
+            or (
+                spec_cfg is not None
+                and getattr(spec_cfg, "draft_model_config", None) is not None
+                and vllm_config.model_config == spec_cfg.draft_model_config
+            )
+            or prefix.startswith("drafter.")
+        )
+        lod_eligible = (
+            attn_type == AttentionType.DECODER
+            and sliding_window is None
+            and not is_draft
+        )
+        lod_layer_on = lod_eligible and lod.is_layer_enabled(
+            prefix, total_layers=total_layers
+        )
+        self._full_attn_lod_excluded = bool(
+            lod.enabled and lod_eligible and not lod_layer_on
+        )
+        if lod_layer_on:
+            if not getattr(
+                vllm_config.cache_config,
+                "enable_independent_attention_pools",
+                False,
+            ):
+                raise ValueError(
+                    "LoD attention requires --enable-independent-attention-pools"
+                )
+            if (
+                self.attn_backend.get_name() != "TRITON_ATTN"
+                or alibi_slopes is not None
+                or use_alibi_sqrt
+                or logits_soft_cap not in (None, 0)
+                or extra_impl_args.get("sinks") is not None
+                or extra_impl_args.get("chunk_lookback", -1) != -1
+                or kv_sharing_target_layer_name is not None
+                or mm_prefix_clamp_sliding_window
+                or getattr(vllm_config.model_config, "is_mm_prefix_lm", False)
+                or self.head_size_v != head_size
+                or kv_cache_dtype
+                not in ("auto", "float16", "bfloat16", "fp8", "fp8_e4m3")
+                or vllm_config.parallel_config.decode_context_parallel_size != 1
+                or vllm_config.parallel_config.prefill_context_parallel_size != 1
+            ):
+                raise NotImplementedError(
+                    "Full LoD requires Triton global causal attention, native/FP8 "
+                    "cache, equal K/V dimensions and no context parallelism, "
+                    "ALiBi, softcap, learned sinks or KV sharing"
+                )
+            from vllm.v1.attention.lod.binding import FullAttLoDBinding
+            from vllm.v1.attention.lod.reservation import FULL_LOD_DECODE_CAPACITY
+
+            capture_sizes = getattr(
+                getattr(vllm_config, "compilation_config", None),
+                "cudagraph_capture_sizes",
+                None,
+            ) or [0]
+            decode_capacity = max(
+                int(getattr(vllm_config.scheduler_config, "max_num_seqs", 1) or 1),
+                max(int(x) for x in capture_sizes),
+                FULL_LOD_DECODE_CAPACITY,
+            )
+            shared_groups = getattr(
+                vllm_config.compilation_config,
+                "_full_attn_lod_shared_scratch_groups",
+                None,
+            )
+            if shared_groups is None:
+                shared_groups = set()
+                vllm_config.compilation_config._full_attn_lod_shared_scratch_groups = (
+                    shared_groups
+                )
+            elif not vllm_config.compilation_config.static_forward_context:
+                shared_groups.clear()
+            scratch_key = (
+                min(
+                    vllm_config.scheduler_config.max_num_batched_tokens, decode_capacity
+                ),
+                num_heads,
+                head_size,
+                *(
+                    (
+                        "threshold",
+                        vllm_config.scheduler_config.max_num_batched_tokens,
+                    )
+                    if lod.uses_threshold
+                    else ()
+                ),
+            )
+            reserve_fast_scratch = scratch_key not in shared_groups
+            shared_groups.add(scratch_key)
+
+            self.full_attn_lod = FullAttLoDBinding(
+                lod,
+                max_tokens=vllm_config.model_config.max_model_len,
+                max_queries=vllm_config.scheduler_config.max_num_batched_tokens,
+                heads=num_heads,
+                kv_heads=num_kv_heads,
+                head_dim=head_size,
+                query_dtype=dtype,
+                scale=scale,
+                # KV connectors can import or restore native pages without
+                # local slot writes. Rebuild summaries in that case; otherwise
+                # scheduler slots cover all native mutations. KV scales are
+                # loaded before cache binding and stay fixed during serving.
+                incremental=vllm_config.kv_transfer_config is None,
+                decode_capacity=decode_capacity,
+                share_fast_scratch=True,
+                reserve_fast_scratch=reserve_fast_scratch,
+            )
+            if self.full_attn_lod.supports_fast:
+                from vllm.v1.attention.lod.backend import FullLoDTritonBackend
+
+                # Request virtual 16-token blocks only for compatible LoD layers.
+                # The native/non-LoD Triton backend and allocation size stay intact.
+                self.attn_backend = FullLoDTritonBackend
+            # LoD dequantizes native KV, but expects floating-point queries.
+            self.impl.supports_quant_query_input = False
+            self.impl._full_attn_lod_enabled = True
+            # The planner can reduce max_model_len during auto-fit, before bind.
+            self._full_attn_lod_model_config = vllm_config.model_config
+
         # For cuda-alike (CUDA and ROCM) and cpu platforms, we control how
         # torch.compile works by registering the attention as one giant
         # opaque custom op. For other platforms, we directly call them
@@ -655,6 +790,25 @@ class Attention(nn.Module, AttentionLayerBase):
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self.attn_backend
 
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        """Allocate reserved LoD workspaces before warmup, never inside forward."""
+        lod = getattr(self, "full_attn_lod", None)
+        if lod is not None:
+            model_config = getattr(self, "_full_attn_lod_model_config", None)
+            lod.bind(
+                kv_cache,
+                max_tokens=model_config.max_model_len
+                if model_config is not None
+                else None,
+                fp8_dtype=(
+                    self.impl.fp8_dtype
+                    if self.kv_cache_dtype.startswith("fp8")
+                    else None
+                ),
+            )
+        # Publish the native cache only after side-state binding succeeds.
+        super().bind_kv_cache(kv_cache)
+
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
         # Block size may get updated after model loading, refresh it
         block_size = vllm_config.cache_config.block_size
@@ -747,7 +901,11 @@ class Attention(nn.Module, AttentionLayerBase):
                 spec, sliding_window=self.sliding_window
             )
         else:
+            lod = getattr(self, "full_attn_lod", None)
             spec = AttentionSpec(
+                lod_reservation=lod.reservation(block_size)
+                if lod is not None
+                else None,
                 block_size=block_size,
                 num_kv_heads=self.num_kv_heads,
                 head_size=self.head_size,
