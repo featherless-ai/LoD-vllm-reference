@@ -248,16 +248,30 @@ def minimax_m3_build_sparse_block_table_decode(
     seq_lens: torch.Tensor,  # [batch]
     decode_query_len: int = 1,
     block_page_stride: int = PAGES_PER_SPARSE_BLOCK,
+    *,
+    out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build one page-16 sparse block table row per decode query token."""
+    """Build decode tables, optionally into caller-owned graph-safe buffers."""
+    assert topk_idx.shape[0] == 1, "AITER sparse PA requires num_kv_heads == 1"
     total_q = topk_idx.shape[1]
     expected_q = block_table.shape[0] * decode_query_len
     assert total_q == expected_q, (
         "MiniMax-M3 decode top-k rows must equal batch * decode_query_len: "
         f"{total_q} != {expected_q}"
     )
-    sparse_bt, sparse_ctx = minimax_m3_alloc_sparse_block_table(topk_idx)
     topk = topk_idx.shape[-1]
+    if out is None:
+        sparse_bt, sparse_ctx = minimax_m3_alloc_sparse_block_table(topk_idx)
+    else:
+        sparse_bt, sparse_ctx = out
+        if (
+            sparse_bt.shape != (total_q, topk * PAGES_PER_SPARSE_BLOCK)
+            or sparse_ctx.shape != (total_q,)
+            or sparse_bt.stride(1) != 1
+            or not sparse_ctx.is_contiguous()
+            or any(t.dtype != torch.int32 or t.device != topk_idx.device for t in out)
+        ):
+            raise ValueError("MiniMax sparse decode output buffer geometry mismatch")
     _build_sparse_block_table_kernel[(total_q,)](
         topk_idx,
         block_table,

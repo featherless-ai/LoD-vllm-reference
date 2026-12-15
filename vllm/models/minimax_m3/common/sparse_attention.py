@@ -616,6 +616,7 @@ def select_main_backend_and_impl_cls(
     num_kv_heads: int,
     emits_sparse_block_table: bool = False,
     use_flashinfer_msa: bool = False,
+    lod_enabled: bool = False,
 ) -> tuple[type[MiniMaxM3SparseBackend], type[MiniMaxM3SparseImpl]]:
     """Pick the main attention backend and implementation.
 
@@ -633,6 +634,7 @@ def select_main_backend_and_impl_cls(
     use_msa = (
         current_platform.is_cuda()
         and current_platform.is_device_capability_family(100)
+        and not lod_enabled
         and topk_blocks in (4, 8, 16, 32)
         and kv_cache_dtype != "fp8_e5m2"
     )
@@ -659,7 +661,12 @@ def select_main_backend_and_impl_cls(
             f"the SM100 MSA backend (kv_cache_dtype={kv_cache_dtype}, "
             f"topk_blocks={topk_blocks})"
         )
-    use_flashinfer_msa = use_flashinfer_msa and not use_msa and not use_aiter_sparse_pa
+    use_flashinfer_msa = (
+        use_flashinfer_msa
+        and not lod_enabled
+        and not use_msa
+        and not use_aiter_sparse_pa
+    )
     if use_aiter_sparse_pa:
         selected = "AITER_SPARSE_PA"
     elif use_msa:
@@ -700,3 +707,19 @@ def select_main_backend_and_impl_cls(
 
         return MiniMaxM3SparseFlashInferBackend, MiniMaxM3SparseFlashInferImpl
     return MiniMaxM3SparseBackend, MiniMaxM3SparseTritonImpl
+
+
+def select_main_impl_cls(
+    *,
+    topk_blocks: int,
+    kv_cache_dtype: str,
+    num_kv_heads: int,
+    lod_enabled: bool = False,
+) -> type[MiniMaxM3SparseImpl]:
+    """Backward-compatible implementation-only selector."""
+    return select_main_backend_and_impl_cls(
+        topk_blocks=topk_blocks,
+        kv_cache_dtype=kv_cache_dtype,
+        num_kv_heads=num_kv_heads,
+        lod_enabled=lod_enabled,
+    )[1]

@@ -148,68 +148,77 @@ def _gqa_sparse_fwd_kernel(
         for _ in range(real_topk):
             blk = tl.load(t_ptr_j).to(tl.int32)
             t_ptr_j = t_ptr_j + stride_tk
-            c = blk * BLOCK_SIZE_K
-            page = tl.load(bt_row + blk).to(tl.int64)
-            pos = c + off_n
-            pos_mask = pos < seq_len
-            k = tl.load(
-                kv_cache_ptr
-                + page * stride_kv_blk
-                + pid_kh * stride_kv_h
-                + off_n[None, :] * stride_kv_pos
-                + off_d[:, None] * stride_kv_d,
-                mask=d_mask[:, None] & pos_mask[None, :],
-                other=0.0,
-            )
-            if USE_FP8:
-                k = k.to(q.dtype)
-                if KV_SCALE_MODE == 1:
-                    k = (k * tl.load(k_scale_ptr)).to(q.dtype)
-                elif KV_SCALE_MODE == 2:
-                    k_scale = tl.load(
-                        k_scale_ptr
-                        + pid_kh * stride_ks_h
-                        + (page * BLOCK_SIZE_K + off_n) * stride_ks_t,
-                        mask=pos_mask,
-                        other=1.0,
-                    )
-                    k = (k * k_scale[None, :]).to(q.dtype)
-            qk = tl.zeros((BLOCK_SIZE_Q, BLOCK_SIZE_H, BLOCK_SIZE_K), dtype=tl.float32)
-            # causal: q_abs_pos - k_off >= block_start (c)
-            qk += tl.where(off_q[:, None, :] >= c, 0, float("-inf"))
-            qk = tl.reshape(qk, BLOCK_SIZE_QH, BLOCK_SIZE_K)
-            qk += tl.dot(q, k) * sm_scale_log2e
-            qk += tl.where(pos_mask[None, :], 0, float("-inf"))
-            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-            p = tl.exp2(qk - m_ij[:, None])
-            l_ij = tl.sum(p, axis=1)
-            acc_o = acc_o * tl.exp2(m_i - m_ij)[:, None]
-            v = tl.load(
-                kv_cache_ptr
-                + page * stride_kv_blk
-                + pid_kh * stride_kv_h
-                + off_n[:, None] * stride_kv_pos
-                + (head_dim + off_d[None, :]) * stride_kv_d,
-                mask=pos_mask[:, None] & d_mask[None, :],
-                other=0.0,
-            )
-            if USE_FP8:
-                v = v.to(q.dtype)
-                if KV_SCALE_MODE == 1:
-                    v = (v * tl.load(v_scale_ptr)).to(q.dtype)
-                elif KV_SCALE_MODE == 2:
-                    v_scale = tl.load(
-                        v_scale_ptr
-                        + pid_kh * stride_vs_h
-                        + (page * BLOCK_SIZE_K + off_n) * stride_vs_t,
-                        mask=pos_mask,
-                        other=1.0,
-                    )
-                    v = (v * v_scale[:, None]).to(q.dtype)
-            acc_o += tl.dot(p.to(v.dtype), v)
-            m_i = m_ij
-            lse_i = m_ij + tl.log2(tl.exp2(lse_i - m_ij) + l_ij)
-        acc_o = acc_o * tl.exp2(m_i - lse_i)[:, None]
+            # LoD may return fewer blocks than the visible native context.
+            # Skip padding before table reads or empty-softmax arithmetic.
+            if blk >= 0:
+                c = blk * BLOCK_SIZE_K
+                page = tl.load(bt_row + blk).to(tl.int64)
+                pos = c + off_n
+                pos_mask = pos < seq_len
+                k = tl.load(
+                    kv_cache_ptr
+                    + page * stride_kv_blk
+                    + pid_kh * stride_kv_h
+                    + off_n[None, :] * stride_kv_pos
+                    + off_d[:, None] * stride_kv_d,
+                    mask=d_mask[:, None] & pos_mask[None, :],
+                    other=0.0,
+                )
+                if USE_FP8:
+                    k = k.to(q.dtype)
+                    if KV_SCALE_MODE == 1:
+                        k = (k * tl.load(k_scale_ptr)).to(q.dtype)
+                    elif KV_SCALE_MODE == 2:
+                        k_scale = tl.load(
+                            k_scale_ptr
+                            + pid_kh * stride_ks_h
+                            + (page * BLOCK_SIZE_K + off_n) * stride_ks_t,
+                            mask=pos_mask,
+                            other=1.0,
+                        )
+                        k = (k * k_scale[None, :]).to(q.dtype)
+                qk = tl.zeros(
+                    (BLOCK_SIZE_Q, BLOCK_SIZE_H, BLOCK_SIZE_K), dtype=tl.float32
+                )
+                # causal: q_abs_pos - k_off >= block_start (c)
+                qk += tl.where(off_q[:, None, :] >= c, 0, float("-inf"))
+                qk = tl.reshape(qk, BLOCK_SIZE_QH, BLOCK_SIZE_K)
+                qk += tl.dot(q, k) * sm_scale_log2e
+                qk += tl.where(pos_mask[None, :], 0, float("-inf"))
+                m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+                p = tl.exp2(qk - m_ij[:, None])
+                l_ij = tl.sum(p, axis=1)
+                acc_o = acc_o * tl.exp2(m_i - m_ij)[:, None]
+                v = tl.load(
+                    kv_cache_ptr
+                    + page * stride_kv_blk
+                    + pid_kh * stride_kv_h
+                    + off_n[:, None] * stride_kv_pos
+                    + (head_dim + off_d[None, :]) * stride_kv_d,
+                    mask=pos_mask[:, None] & d_mask[None, :],
+                    other=0.0,
+                )
+                if USE_FP8:
+                    v = v.to(q.dtype)
+                    if KV_SCALE_MODE == 1:
+                        v = (v * tl.load(v_scale_ptr)).to(q.dtype)
+                    elif KV_SCALE_MODE == 2:
+                        v_scale = tl.load(
+                            v_scale_ptr
+                            + pid_kh * stride_vs_h
+                            + (page * BLOCK_SIZE_K + off_n) * stride_vs_t,
+                            mask=pos_mask,
+                            other=1.0,
+                        )
+                        v = (v * v_scale[:, None]).to(q.dtype)
+                acc_o += tl.dot(p.to(v.dtype), v)
+                m_i = m_ij
+                lse_i = m_ij + tl.log2(tl.exp2(lse_i - m_ij) + l_ij)
+        acc_o = tl.where(
+            lse_i[:, None] > float("-inf"),
+            acc_o * tl.exp2(m_i - lse_i)[:, None],
+            0.0,
+        )
         acc_o = tl.reshape(acc_o, BLOCK_SIZE_Q, BLOCK_SIZE_H, BLOCK_SIZE_D)
         tl.store(
             o_ptr

@@ -861,6 +861,14 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         #
         # The attend gate further down needs this too: an emitted table is what
         # lets it serve more than one KV head per rank.
+        lod_enabled = vllm_config.attention_config.sparse_lod.is_layer_enabled(
+            self.layer_name,
+            total_layers=config.num_hidden_layers,
+        )
+        if lod_enabled and self.use_nvfp4_kv:
+            raise NotImplementedError("Sparse LoD does not support NVFP4 KV cache")
+        if lod_enabled:
+            msa_indexer_impl_cls = None
         self.indexer_emits_table = msa_indexer_impl_cls is not None
         # The backend names the metadata builder, which for the MSA path is
         # the one that rebases the block table the indexer's top-k resolves
@@ -870,6 +878,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             kv_cache_dtype=self.kv_cache_dtype,
             num_kv_heads=self.num_kv_heads,
             emits_sparse_block_table=self.indexer_emits_table,
+            lod_enabled=lod_enabled,
         )
         # impl is AttentionImplBase (broader than AttentionLayerBase's annotation).
         self.impl: MiniMaxM3SparseImpl = main_impl_cls(  # type: ignore[assignment]
@@ -1729,7 +1738,8 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         self.sparse_bt_buffer: torch.Tensor | None = None
         self.sparse_ctx_buffer: torch.Tensor | None = None
         self.indexer_cp = False
-        if _sparse_attention_layer_ids(config):
+        sparse_layer_ids = _sparse_attention_layer_ids(config)
+        if sparse_layer_ids:
             tp_size = get_tensor_model_parallel_world_size()
             num_index_heads = max(1, config.index_n_heads // tp_size)
             max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
@@ -1747,6 +1757,13 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             use_nvfp4_kv = get_kv_quant_mode(
                 vllm_config.cache_config.cache_dtype
             ).is_nvfp4
+            all_sparse_lod = all(
+                vllm_config.attention_config.sparse_lod.is_layer_enabled(
+                    f"{prefix}.layers.{lid}.self_attn.attn",
+                    total_layers=config.num_hidden_layers,
+                )
+                for lid in sparse_layer_ids
+            )
             # The only MSA indexer probe. It has to live here rather than in
             # the layer because the buffers it gates are one allocation shared
             # by all of them, so the answer is needed before any layer exists,
@@ -1760,7 +1777,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             # no page table.
             impl_cls = (
                 None
-                if use_nvfp4_kv
+                if use_nvfp4_kv or all_sparse_lod
                 else select_msa_indexer_impl_cls(
                     topk_blocks=config.index_topk_blocks,
                     sparse_block_size=config.index_block_size,

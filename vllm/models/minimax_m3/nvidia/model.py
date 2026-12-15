@@ -978,11 +978,18 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             indexer_kv_dtype=self.indexer_kv_dtype,
             model_dtype=vllm_config.model_config.dtype,
         )
+        lod_enabled = vllm_config.attention_config.sparse_lod.is_layer_enabled(
+            self.layer_name,
+            total_layers=config.num_hidden_layers,
+        )
+        if lod_enabled and self.use_nvfp4_kv:
+            raise NotImplementedError("Sparse LoD does not support NVFP4 KV cache")
         self.attn_backend, impl_cls = select_main_backend_and_impl_cls(
             topk_blocks=config.index_topk_blocks,
             kv_cache_dtype=self.kv_cache_dtype,
             num_kv_heads=self.num_kv_heads,
             use_flashinfer_msa=use_flashinfer_msa,
+            lod_enabled=lod_enabled,
         )
         self.impl: MiniMaxM3SparseImpl = impl_cls(  # type: ignore[assignment]
             self.num_heads,

@@ -14,13 +14,19 @@ main attention.
 `select_indexer_impl_cls`) and delegates `forward` to it.
 """
 
-from dataclasses import dataclass
-from typing import ClassVar
+import math
+from dataclasses import dataclass, replace
+from typing import Any, ClassVar
 
 import torch
 from torch import nn
 
-from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
+from vllm.config import (
+    CacheConfig,
+    VllmConfig,
+    get_current_vllm_config,
+    get_current_vllm_config_or_none,
+)
 from vllm.config.attention import IndexerKVDType
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
@@ -147,6 +153,24 @@ class MiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
                 "'nvfp4')."
             )
         self.kv_cache = torch.tensor([])
+        # Configured by the owning indexer. Request-local buffers are allocated
+        # during model construction; physical summaries wait for cache binding.
+        self.lod_options = None
+        self.lod_centroid_options = None
+        self.lod_centroid_budget = None
+        self.lod_admission_steps = 1
+        self.lod_prefill = None
+        self.lod_key_scale = None
+        self.lod_query_buffer = None
+        self.lod_fast: Any = None
+        self.lod_fast_routing: tuple[str, str, str, str, float, bool] = (
+            "topk",
+            "topk",
+            "topk",
+            "region",
+            4.0,
+            False,
+        )
         self.head_dim = head_dim
         self.indexer_kv_dtype = indexer_kv_dtype
         # Side-cache storage dtype: bf16, e4m3 for the fp8 score path, or uint8
@@ -163,11 +187,320 @@ class MiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
 
+    def _fast_eligible(
+        self,
+        block_size: int,
+        num_blocks: int = 2,
+        vllm_cfg: VllmConfig | None = None,
+    ) -> bool:
+        """Check whether this layer can use SparseAttLoDFast safely."""
+        if (
+            self.lod_options is None
+            or num_blocks <= 1
+            or self.lod_centroid_options is not None
+            or self.indexer_kv_dtype not in ("bf16", "fp8", "fp8_e4m3")
+        ):
+            return False
+        options, _, summary_dtype, _, _ = self.lod_options
+        if vllm_cfg is None:
+            vllm_cfg = get_current_vllm_config()
+        if (
+            getattr(vllm_cfg, "speculative_config", None) is not None
+            or getattr(vllm_cfg, "kv_transfer_config", None) is not None
+        ):
+            return False
+        uses_threshold_or_norm = (
+            self.lod_fast_routing[2] == "threshold" or self.lod_fast_routing[5]
+        )
+        allowed_refinement = ("none",) if uses_threshold_or_norm else ("none", "token")
+        return (
+            options["summary_policy"] == "cache"
+            and options["chunk_size"] is None
+            and options["head_dim"] >= 16
+            and options["refinement"] in allowed_refinement
+            and self.lod_fast_routing[1] == "topk"
+            and summary_dtype == torch.bfloat16
+            and block_size % options["sparse_block_size"] == 0
+            and options["sparse_block_size"] % options["page_size"] == 0
+            and options["sparse_block_size"] % 32 == 0
+            and (options["top_k"] & (options["top_k"] - 1)) == 0
+            and options["top_k"] <= 32
+            and (options["candidate_k"] & (options["candidate_k"] - 1)) == 0
+            and options["top_k"] <= options["candidate_k"] <= 512
+        )
+
+    def initialize_lod(
+        self,
+        block_size: int,
+        num_blocks: int,
+        device: torch.device,
+        *,
+        defer_chunk_cache: bool = False,
+    ) -> None:
+        """Allocate LoD workspaces before profiling when physical size is irrelevant.
+
+        Request-local BF16 pages do not depend on num_blocks; their provisional
+        capacity is replaced at bind without reallocating those profiled buffers.
+        Optional physical chunks defer allocation until the pool size is known.
+        Cached pages likewise require the native pool size at binding.
+        """
+        from vllm.v1.attention.lod.prefill import SparseAttLoDPrefill
+        from vllm.v1.attention.lod.session import SparseAttLoDSession
+        from vllm.v1.attention.lod.sparse_selector import SparseAttLoDSelector
+
+        assert self.lod_options is not None
+        options, max_queries, summary_dtype, query_dtype, request_capacity = (
+            self.lod_options
+        )
+        # Fast cached-page sparse LoD path: incremental slot_mapping updates +
+        # Split-K decode + per-request 2D MFMA prefill, writing directly to
+        # topk_indices_buffer ([H, T, K] on both ROCm and CUDA).
+        if self._fast_eligible(block_size, num_blocks):
+            from vllm.v1.attention.lod.sparse_fast import SparseAttLoDFast
+
+            max_seqs = getattr(
+                getattr(get_current_vllm_config(), "scheduler_config", None),
+                "max_num_seqs",
+                32,
+            )
+            self.lod_fast = SparseAttLoDFast(
+                num_blocks=num_blocks,
+                block_size=block_size,
+                sparse_block_size=options["sparse_block_size"],
+                page_size=options["page_size"],
+                heads=options["heads"],
+                head_dim=options["head_dim"],
+                max_tokens=options["max_tokens"],
+                max_decode_seqs=max(int(max_seqs or 32), 32),
+                max_prefill_tokens=max_queries,
+                top_k=options["top_k"],
+                candidate_k=options["candidate_k"],
+                sink_blocks=options["sink_blocks"],
+                local_blocks=options["local_blocks"],
+                refinement=options["refinement"],
+                key_scaling=options["key_scaling"],
+                rms_scale_max=options["rms_scale_max"],
+                routing_mode=self.lod_fast_routing[0],
+                prefill_routing_mode=self.lod_fast_routing[1],
+                decode_routing_mode=self.lod_fast_routing[2],
+                threshold_rule=self.lod_fast_routing[3],
+                region_threshold=self.lod_fast_routing[4],
+                normalize_routing_query=self.lod_fast_routing[5],
+                summary_dtype=summary_dtype,
+                device=device,
+            )
+            self.lod_prefill = None
+            return
+        self.lod_fast = None
+        admission = None
+        selector_options = dict(options)
+        if self.lod_centroid_options is not None:
+            from vllm.v1.attention.lod.admission import LoDCentroidAdmission
+            from vllm.v1.attention.lod.centroids import LoDCentroidHierarchy
+            from vllm.v1.attention.lod.minimax import SparseAttLoDMiniMaxCentroidRouter
+            from vllm.v1.attention.lod.progress import LoDCentroidProgress
+
+            c = self.lod_centroid_options
+            hierarchy = LoDCentroidHierarchy(
+                c["rows"],
+                c["units"],
+                c["capacity"],
+                options["head_dim"],
+                device,
+                key_scaling=options["key_scaling"],
+                summary_dtype=summary_dtype,
+                rms_scale_max=options["rms_scale_max"],
+                assignment_mode=c.get("assignment_mode", "dot"),
+            )
+            progress = LoDCentroidProgress(
+                hierarchy, c["unit_tokens"], options["max_tokens"], c["max_posts"]
+            )
+            admission = LoDCentroidAdmission(
+                progress, min_centroids=c["minimum"], growth_factor=c["growth"]
+            )
+            routing_mode = c.get("routing_mode", "topk")
+            pop_weight = c.get("population_weight", False)
+            route_scale = (
+                1.0 / math.sqrt(options["head_dim"])
+                if (routing_mode == "threshold" or pop_weight)
+                else 1.0
+            )
+            selector_options["centroid_router"] = SparseAttLoDMiniMaxCentroidRouter(
+                progress,
+                options["queries"],
+                options["heads"],
+                options["max_tokens"],
+                options["sparse_block_size"],
+                c["routes"],
+                minimum_blocks=options["top_k"],
+                sink_blocks=options["sink_blocks"],
+                local_blocks=options["local_blocks"],
+                scale=route_scale,
+                population_weight=pop_weight,
+                normalize_routing_query=c.get("normalize_routing_query", False),
+                refinement_cap=c.get("refinement_cap"),
+                routing_mode=routing_mode,
+                threshold_rule=c.get("threshold_rule", "entry"),
+                region_threshold=c.get("region_threshold", 64.0),
+            )
+        selector = SparseAttLoDSelector(
+            block_size=block_size, device=device, **selector_options
+        )
+        session = SparseAttLoDSession(
+            selector,
+            num_blocks,
+            summary_dtype=summary_dtype,
+            key_scale=self.lod_key_scale,
+            request_capacity=request_capacity,
+            defer_chunk_cache=defer_chunk_cache,
+            centroid_admission=admission,
+            centroid_null_block_id=0 if admission is not None else None,
+        )
+        self.lod_prefill = SparseAttLoDPrefill(
+            session, max_queries, query_dtype=query_dtype
+        )
+
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        # Rebinding changes native pointers, so callers must recapture graphs.
+        # Physical-page replacement builds atomically and can temporarily retain
+        # both sessions (including centroid chains). Under a tight memory budget,
+        # discard old graphs and unbind first instead of relying on atomic rebind.
         # [B, H=1, N, C] -> [B, N, C]
-        self.kv_cache = kv_cache.squeeze(1)
+        keys = kv_cache.squeeze(1)
+        if self.lod_prefill is not None and self.lod_prefill.session.pages is not None:
+            session = self.lod_prefill.session
+            if session.decoder is not None or self.lod_prefill.valid_tokens is not None:
+                raise ValueError(
+                    "MiniMax profiled request-local cache must use native keys"
+                )
+            if (
+                keys.ndim != 3
+                or keys.shape[1:]
+                != (session.selector.block_size, session.selector.head_dim)
+                or keys.shape[0] <= 0
+                or keys.device != session.means.device
+                or keys.dtype != self.dtype
+            ):
+                raise ValueError(
+                    "MiniMax LoD bound cache differs from profiled geometry"
+                )
+            # Keep profiled request-local buffers. Only optional physical chunk
+            # storage allocates here, covered by its separate per-block budget.
+            session.bind_request_local_blocks(keys.shape[0])
+        elif self.lod_options is not None:
+            self.initialize_lod(keys.shape[1], keys.shape[0], keys.device)
+        self.kv_cache = keys
+
+    def unbind_lod_cache(self) -> None:
+        """Release pool-dependent LoD storage on profiling/runner teardown.
+
+        Request-local buffers belong to model-load memory accounting and retain
+        their addresses for the next bind. Physical pages, their query workspaces,
+        and physical chunks were reserved separately and must not keep a previous
+        pool's allocation alive. Callers must discard captured graphs on unbind.
+        """
+        if self.lod_fast is not None:
+            from vllm.v1.attention.lod.sparse_fast import (
+                clear_shared_sparse_fast_scratch,
+            )
+
+            self.lod_fast = None
+            clear_shared_sparse_fast_scratch()
+        if self.lod_prefill is None:
+            return
+        self.lod_prefill.session.invalidate_centroids()
+        if self.lod_prefill.session.pages is None:
+            self.lod_prefill = None
+        else:
+            self.lod_prefill.session.selector.chunk_cache = None
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        # Request-local workspaces are already profiled during model load.
+        # Cached summaries and their workspaces allocate at binding, so report
+        # those separately without padding/changing the native cache layout.
+        reservation = None
+        if self.lod_options is not None:
+            from vllm.v1.attention.lod.reservation import LoDReservation
+
+            options, max_queries, summary_dtype, query_dtype, _ = self.lod_options
+            allocation = vllm_config.cache_config.block_size
+            kernel = MiniMaxM3IndexerBackend.get_supported_kernel_block_sizes()[0]
+            assert isinstance(kernel, int)
+            kernel_block = min(allocation, kernel)
+            if self._fast_eligible(kernel_block, vllm_cfg=vllm_config):
+                max_seqs = getattr(
+                    getattr(vllm_config, "scheduler_config", None), "max_num_seqs", 32
+                )
+                ctx_caches = [
+                    layer
+                    for layer in getattr(
+                        getattr(vllm_config, "compilation_config", None),
+                        "static_forward_context",
+                        {},
+                    ).values()
+                    if isinstance(layer, MiniMaxM3IndexerCache)
+                    and layer._fast_eligible(kernel_block, vllm_cfg=vllm_config)
+                ]
+                is_first_fast = not ctx_caches or ctx_caches[0] is self
+                reservation = LoDReservation.sparse_fast(
+                    heads=options["heads"],
+                    head_dim=options["head_dim"],
+                    max_tokens=options["max_tokens"],
+                    max_decode_seqs=max(int(max_seqs or 32), 32),
+                    max_prefill_tokens=max(int(max_queries or 32), 32),
+                    sparse_block_size=options["sparse_block_size"],
+                    top_k=options["top_k"],
+                    allocation_block_size=allocation,
+                    page_size=options["page_size"],
+                    summary_bytes=summary_dtype.itemsize,
+                    refinement=options["refinement"],
+                    candidate_k=options["candidate_k"],
+                    include_shared_scratch=is_first_fast,
+                    decode_use_threshold=self.lod_fast_routing[2] == "threshold",
+                )
+            elif options["summary_policy"] == "cache":
+                reservation = LoDReservation.sparse_cached_pages(
+                    query_tile=options["queries"],
+                    heads=options["heads"],
+                    head_dim=options["head_dim"],
+                    max_tokens=options["max_tokens"],
+                    sparse_block_size=options["sparse_block_size"],
+                    candidate_k=options["candidate_k"],
+                    top_k=options["top_k"],
+                    max_query_tokens=max_queries,
+                    allocation_block_size=allocation,
+                    kernel_block_size=kernel_block,
+                    page_size=options["page_size"],
+                    summary_bytes=summary_dtype.itemsize,
+                    query_bytes=query_dtype.itemsize,
+                    chunk_size=options.get("chunk_size"),
+                    chunk_candidate_k=options.get("chunk_candidate_k", 64),
+                    chunk_cache_policy=options.get("chunk_cache_policy", "rebuild"),
+                )
+            elif (
+                options.get("chunk_size") is not None
+                and options.get("chunk_cache_policy") == "cache"
+            ):
+                reservation = LoDReservation.sparse_cached_chunks(
+                    allocation_block_size=allocation,
+                    kernel_block_size=kernel_block,
+                    chunk_size=options["chunk_size"],
+                    head_dim=options["head_dim"],
+                    summary_bytes=summary_dtype.itemsize,
+                )
+        if (
+            self.lod_options is not None
+            and self.lod_centroid_budget is not None
+            and options["summary_policy"] == "cache"
+        ):
+            # Rebuilt request-local sessions were already charged at model load.
+            # Physical-page sessions are constructed after native pool sizing.
+            assert reservation is not None
+            reservation = replace(
+                reservation,
+                fixed_bytes=reservation.fixed_bytes
+                + self.lod_centroid_budget.fixed_bytes,
+            )
         # Key-only: MLAAttentionSpec budgets one vector/token (not 2x for K+V).
         spec = MLAAttentionSpec(
             block_size=vllm_config.cache_config.block_size,
@@ -175,6 +508,7 @@ class MiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
             head_size=self.head_size,
             dtype=self.dtype,
             cache_role=SparseCacheRole.INDEXER,
+            lod_reservation=reservation,
         )
         return FullAttentionManager.layer_config(spec)
 
@@ -229,6 +563,12 @@ class MiniMaxM3IndexerMetadata(AttentionMetadata):
 
     prefill: MiniMaxM3IndexerPrefillMetadata | None = None
     decode: MiniMaxM3IndexerDecodeMetadata | None = None
+    # The LoD packed-query adapter needs the unsplit parent scheduler metadata.
+    lod_query_start_loc: torch.Tensor | None = None
+    lod_block_table: torch.Tensor | None = None
+    lod_generations: torch.Tensor | None = None
+    # Parent batch's corrected prefix, not the possibly split query's context.
+    lod_committed_lens: torch.Tensor | None = None
 
 
 class MiniMaxM3IndexerMetadataBuilder(
@@ -363,6 +703,10 @@ class MiniMaxM3IndexerTritonMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
             num_prefill_tokens=num_prefill_tokens,
             prefill=prefill_metadata,
             decode=decode_metadata,
+            lod_query_start_loc=query_start_loc,
+            lod_block_table=block_table,
+            lod_generations=common_attn_metadata.lod_generations,
+            lod_committed_lens=common_attn_metadata.lod_committed_lens,
         )
 
 
@@ -429,6 +773,233 @@ class MiniMaxM3IndexerImpl(nn.Module):
             indexer_kv_dtype=indexer_kv_dtype,
             backend_cls=type(self).indexer_backend_cls,
         )
+        vllm_config = get_current_vllm_config()
+        lod = vllm_config.attention_config.sparse_lod
+        if lod.is_layer_enabled(
+            prefix,
+            total_layers=vllm_config.model_config.hf_text_config.num_hidden_layers,
+        ):
+            if not getattr(
+                getattr(vllm_config, "cache_config", None),
+                "enable_independent_attention_pools",
+                False,
+            ):
+                raise ValueError(
+                    "LoD attention requires --enable-independent-attention-pools"
+                )
+            # Explicitly bound the first engine hook to qualified primitives.
+            # No requested tier or policy may be silently ignored.
+            centroid_supported = (
+                lod.centroid_enabled
+                and not lod.chunk_enabled
+                and lod.centroid_cache_policy == "rebuild"
+                and lod.refinement in ("token", "page")
+            )
+            # Every tier borrows mutable selector/prefill outputs. Until each
+            # ubatch owns a separate workspace, none can execute concurrently.
+            if getattr(
+                getattr(vllm_config, "parallel_config", None), "use_ubatching", False
+            ):
+                raise NotImplementedError(
+                    "MiniMax LoD does not support concurrent ubatching"
+                )
+            routing_supported = (
+                centroid_supported
+                if lod.centroid_enabled
+                else (
+                    lod.chunk_enabled
+                    and lod.chunk_cache_policy in ("rebuild", "cache")
+                    and lod.refinement in ("token", "page")
+                )
+                or (
+                    not lod.centroid_enabled
+                    and not lod.chunk_enabled
+                    and lod.refinement in ("token", "none")
+                )
+            )
+            if (
+                not lod.page_enabled
+                or not routing_supported
+                or indexer_kv_dtype not in ("bf16", "fp8", "fp8_e4m3")
+                or score_type != "max"
+            ):
+                raise NotImplementedError(
+                    "MiniMax core LoD currently requires BF16 or FP8 max scoring, "
+                    "pages, and token/none page routing or token/page chunk routing; "
+                    "centroids require rebuild state, no chunks, token/page refinement"
+                )
+            if num_index_heads != num_kv_heads:
+                raise ValueError("MiniMax core LoD requires matching index/KV heads")
+            if topk_indices_buffer is None:
+                raise ValueError("MiniMax core LoD requires a persistent top-k buffer")
+            if indexer_kv_dtype in ("fp8", "fp8_e4m3"):
+                self.index_cache.lod_key_scale = torch.ones(
+                    (), dtype=torch.float32, device=topk_indices_buffer.device
+                )
+                self.index_cache.lod_query_buffer = torch.empty(
+                    (
+                        vllm_config.scheduler_config.max_num_batched_tokens,
+                        num_index_heads,
+                        index_head_dim,
+                    ),
+                    dtype=vllm_config.model_config.dtype,
+                    device=topk_indices_buffer.device,
+                )
+            max_tokens = vllm_config.model_config.max_model_len
+            # Use a 128-query prefill tile on realistic serving batches to cut
+            # per-chunk Triton/HSA kernel launches by 8x (avoiding MI325X AQL
+            # kernarg ring exhaustion on 60-layer long-context chunked prefill
+            # while keeping full CUDAGraph and async-scheduling compatibility).
+            query_tile = (
+                128
+                if vllm_config.scheduler_config.max_num_batched_tokens >= 128
+                else 16
+            )
+            pf_mode = lod.resolved_prefill_routing_mode()
+            dc_mode = lod.resolved_decode_routing_mode()
+            if centroid_supported:
+                if pf_mode != dc_mode:
+                    raise NotImplementedError(
+                        "MiniMax centroid LoD requires matching prefill_routing_mode "
+                        "and decode_routing_mode; phase-specific overrides are "
+                        "supported on the non-centroid SparseAttLoDFast path"
+                    )
+                from vllm.v1.attention.lod.reservation import LoDReservation
+
+                # Storage covers partial terminal pages conservatively. Admission
+                # only publishes complete fixed intervals of immutable context.
+                max_tokens = (
+                    (max_tokens + lod.page_size - 1) // lod.page_size
+                ) * lod.page_size
+                minimum = lod.resolved_centroid_min_count()
+                growth = lod.resolved_centroid_growth_factor()
+                routes = lod.resolved_route_count()
+                centroid_capacity = max(
+                    minimum, routes, math.ceil(growth * math.sqrt(max_tokens))
+                )
+                c = dict(
+                    rows=vllm_config.scheduler_config.max_num_seqs,
+                    units=lod.centroid_update_tokens // lod.page_size,
+                    capacity=centroid_capacity,
+                    unit_tokens=lod.page_size,
+                    max_posts=lod.centroid_max_pages,
+                    minimum=minimum,
+                    growth=growth,
+                    routes=routes,
+                    assignment_mode=lod.centroid_assignment_mode,
+                    routing_mode=pf_mode,
+                    threshold_rule=lod.threshold_rule,
+                    region_threshold=lod.region_threshold,
+                    population_weight=lod.routing_population_weight,
+                    normalize_routing_query=lod.normalize_routing_query,
+                    refinement_cap=lod.centroid_refinement_cap,
+                )
+                self.index_cache.lod_centroid_budget = LoDReservation.sparse_centroids(
+                    request_capacity=c["rows"],
+                    admission_units=c["units"],
+                    centroid_capacity=c["capacity"],
+                    head_dim=index_head_dim,
+                    summary_bytes=2 if lod.summary_dtype == "bf16" else 4,
+                    unit_tokens=c["unit_tokens"],
+                    max_tokens=max_tokens,
+                    max_posts=c["max_posts"],
+                    query_tile=query_tile,
+                    heads=num_index_heads,
+                    sparse_block_size=sparse_block_size,
+                    # The reference underfill retry retains native-top-k routes.
+                    route_count=min(centroid_capacity, max(routes, topk_blocks)),
+                    coherence=lod.centroid_assignment_mode == "coherence",
+                    threshold=pf_mode == "threshold",
+                )
+                self.index_cache.lod_centroid_options = c
+                # Bound graph/launch work independently of maximum context.
+                # Four intervals cover a 512-token step at the default interval;
+                # larger cold prefixes catch up over subsequent batches. The
+                # centroid gate always opens uncovered tails, so this is a work
+                # budget rather than pruning unadmitted context.
+                self.index_cache.lod_admission_steps = min(
+                    4, max_tokens // lod.centroid_update_tokens
+                )
+                logger.warning(
+                    "MiniMax centroid LoD uses %d bounded catch-up steps per batch; "
+                    "unadmitted context remains eligible; experimental mode",
+                    self.index_cache.lod_admission_steps,
+                )
+            capacity = (max_tokens + sparse_block_size - 1) // sparse_block_size
+            self.index_cache.lod_fast_routing = (
+                lod.routing_mode,
+                pf_mode,
+                dc_mode,
+                lod.threshold_rule,
+                lod.region_threshold,
+                lod.normalize_routing_query,
+            )
+            self.index_cache.lod_options = (
+                dict(
+                    queries=query_tile,
+                    heads=num_index_heads,
+                    head_dim=index_head_dim,
+                    max_tokens=max_tokens,
+                    page_size=lod.page_size,
+                    sparse_block_size=sparse_block_size,
+                    # Centroid/token mode refines every opened block, matching
+                    # the reference; do not insert another page-pruning stage.
+                    candidate_k=capacity
+                    if centroid_supported
+                    else min(lod.candidate_k, capacity),
+                    top_k=topk_blocks,
+                    key_scaling=lod.key_scaling,
+                    rms_scale_max=lod.rms_scale_max,
+                    sink_blocks=init_blocks,
+                    local_blocks=local_blocks,
+                    refinement=lod.refinement,
+                    summary_policy=lod.page_cache_policy,
+                    chunk_size=lod.chunk_size if lod.chunk_enabled else None,
+                    chunk_candidate_k=lod.chunk_candidate_k,
+                    chunk_cache_policy=lod.chunk_cache_policy,
+                ),
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                torch.bfloat16 if lod.summary_dtype == "bf16" else torch.float32,
+                vllm_config.model_config.dtype,
+                (
+                    vllm_config.scheduler_config.max_num_seqs
+                    if lod.page_cache_policy == "rebuild"
+                    else None
+                ),
+            )
+            if not centroid_supported and (
+                pf_mode == "threshold"
+                or dc_mode == "threshold"
+                or lod.normalize_routing_query
+            ):
+                kernel = MiniMaxM3IndexerBackend.get_supported_kernel_block_sizes()[0]
+                assert isinstance(kernel, int)
+                fast_ok = self.index_cache._fast_eligible(
+                    min(vllm_config.cache_config.block_size, kernel),
+                    vllm_cfg=vllm_config,
+                )
+                if (
+                    pf_mode == "threshold"
+                    or not fast_ok
+                    or (lod.normalize_routing_query and dc_mode != "threshold")
+                ):
+                    raise NotImplementedError(
+                        "MiniMax non-centroid threshold/normalized routing requires "
+                        "BF16 cached pages with refinement='none', "
+                        "prefill_routing_mode='topk', decode_routing_mode='threshold', "
+                        "no chunks, no speculation, and no KV connector"
+                    )
+            if lod.page_cache_policy == "rebuild":
+                # Fixed request-local workspaces must be visible to model-load
+                # memory accounting, not allocated after KV pool sizing.
+                kernel = MiniMaxM3IndexerBackend.get_supported_kernel_block_sizes()[0]
+                assert isinstance(kernel, int)
+                self.index_cache.initialize_lod(
+                    min(vllm_config.cache_config.block_size, kernel),
+                    1,
+                    topk_indices_buffer.device,
+                    defer_chunk_cache=True,
+                )
 
     def reserve_workspace(self) -> None:
         """Reserve the workspace-manager scratch `forward` needs; called from
@@ -476,6 +1047,112 @@ class MiniMaxM3IndexerTritonImpl(MiniMaxM3IndexerImpl):
         )
         decode_topk: torch.Tensor | None = None
         prefill_topk: torch.Tensor | None = None
+        lod_fast = self.index_cache.lod_fast
+        if lod_fast is not None:
+            assert buf_htk is not None
+            # buf_htk is always [H, T, K] on both ROCm and CUDA (transposed on CUDA).
+            lod_fast.update_pages(kv, index_md.slot_mapping[:num_tokens])
+            if nd > 0:
+                d = index_md.decode
+                assert d is not None
+                lod_fast.decode(
+                    iq[:nd],
+                    kv,
+                    d.block_table,
+                    d.seq_lens,
+                    buf_htk[:, :nd],
+                    decode_query_len=d.decode_query_len,
+                    rocm_out=True,
+                )
+                decode_topk = buf_htk[:, :nd]
+                if attention_block_table is not None:
+                    from vllm.models.minimax_m3.amd.ops.sparse_pa import (
+                        minimax_m3_build_sparse_block_table_decode,
+                    )
+
+                    assert sparse_block_table_out is not None
+                    assert sparse_context_lens_out is not None
+                    assert block_page_stride is not None
+                    minimax_m3_build_sparse_block_table_decode(
+                        decode_topk,
+                        attention_block_table,
+                        d.seq_lens,
+                        d.decode_query_len,
+                        block_page_stride,
+                        out=(sparse_block_table_out, sparse_context_lens_out),
+                    )
+            if index_md.num_prefill_tokens > 0:
+                p = index_md.prefill
+                assert p is not None
+                lod_fast.prefill(
+                    iq[nd:num_tokens],
+                    p.block_table,
+                    p.cu_seqlens_q,
+                    p.seq_lens,
+                    buf_htk[:, nd:num_tokens],
+                    keys=kv,
+                    max_query_len=p.max_query_len,
+                    rocm_out=True,
+                )
+                prefill_topk = buf_htk[:, nd:num_tokens]
+            return decode_topk, prefill_topk
+        lod = self.index_cache.lod_prefill
+        if lod is not None:
+            assert index_md.lod_query_start_loc is not None
+            assert index_md.lod_block_table is not None
+            assert buf_htk is not None
+            centroid_kwargs = {}
+            if lod.session.centroid_admission is not None:
+                if (
+                    index_md.lod_generations is None
+                    or index_md.lod_committed_lens is None
+                ):
+                    raise RuntimeError(
+                        "MiniMax centroid LoD requires runner epochs and "
+                        "committed-prefix metadata"
+                    )
+                centroid_kwargs = dict(
+                    generations=index_md.lod_generations,
+                    committed_lengths=index_md.lod_committed_lens,
+                    admission_steps=self.index_cache.lod_admission_steps,
+                )
+            if iq.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
+                assert self.index_cache.lod_query_buffer is not None
+                widened = self.index_cache.lod_query_buffer[:num_tokens]
+                widened.copy_(iq)
+                iq = widened
+            selected = lod.forward(
+                iq,
+                kv,
+                index_md.lod_block_table,
+                index_md.lod_query_start_loc,
+                index_md.seq_lens,
+                **centroid_kwargs,
+            )
+            buf_htk[:, :num_tokens].copy_(selected.transpose(0, 1))
+            if nd:
+                decode_topk = buf_htk[:, :nd]
+                if attention_block_table is not None:
+                    from vllm.models.minimax_m3.amd.ops.sparse_pa import (
+                        minimax_m3_build_sparse_block_table_decode,
+                    )
+
+                    d = index_md.decode
+                    assert d is not None
+                    assert sparse_block_table_out is not None
+                    assert sparse_context_lens_out is not None
+                    assert block_page_stride is not None
+                    minimax_m3_build_sparse_block_table_decode(
+                        decode_topk,
+                        attention_block_table,
+                        d.seq_lens,
+                        d.decode_query_len,
+                        block_page_stride,
+                        out=(sparse_block_table_out, sparse_context_lens_out),
+                    )
+            if index_md.num_prefill_tokens:
+                prefill_topk = buf_htk[:, nd:num_tokens]
+            return decode_topk, prefill_topk
         if index_md.num_decodes > 0:
             d = index_md.decode
             assert d is not None
@@ -548,6 +1225,7 @@ def select_indexer_impl_cls(
     topk_blocks: int,
     indexer_kv_dtype: IndexerKVDType | str = "bf16",
     use_flashinfer_msa: bool = False,
+    lod_enabled: bool = False,
 ) -> type[MiniMaxM3IndexerImpl]:
     """Pick the indexer impl off the platform, top-k count, and cache dtype.
 
@@ -562,7 +1240,12 @@ def select_indexer_impl_cls(
     takes the fp8 path through the AITER indexer instead, so this fallback
     stays bf16-only there.
     """
-    if get_current_vllm_config().attention_config.minimax_m3_indexer_cp:
+    current_cfg = get_current_vllm_config_or_none()
+    if getattr(
+        getattr(current_cfg, "attention_config", None), "minimax_m3_indexer_cp", False
+    ):
+        if lod_enabled:
+            raise ValueError("Sparse LoD does not support minimax_m3_indexer_cp")
         # AttentionConfig already rejects non-bf16 index caches; platform and
         # TP size are only known here.
         tp_size = get_tensor_model_parallel_world_size()
@@ -578,7 +1261,9 @@ def select_indexer_impl_cls(
             )
         # The CP impl reuses the Triton builder, which emits ragged decode
         # metadata under adaptive verification; CP decode scores uniform rows.
-        spec_config = get_current_vllm_config().speculative_config
+        spec_config = (
+            current_cfg.speculative_config if current_cfg is not None else None
+        )
         if spec_config is not None and spec_config.enable_adaptive_verification:
             raise ValueError(
                 "attention_config.minimax_m3_indexer_cp does not support adaptive "
@@ -599,6 +1284,12 @@ def select_indexer_impl_cls(
     if indexer_kv_dtype == "mxfp4":
         raise NotImplementedError(
             "indexer_kv_dtype='mxfp4' is not supported by the MiniMax M3 indexer."
+        )
+    if lod_enabled:
+        if indexer_kv_dtype in ("bf16", "fp8", "fp8_e4m3"):
+            return MiniMaxM3IndexerTritonImpl
+        raise NotImplementedError(
+            f"indexer_kv_dtype={indexer_kv_dtype!r} is not supported with Sparse LoD."
         )
     is_cuda = current_platform.is_cuda()
     is_fp8 = indexer_kv_dtype in ("fp8", "fp8_e4m3")
@@ -640,6 +1331,7 @@ def select_indexer_impl_cls(
         return MiniMaxM3IndexerNvfp4Impl
     use_msa = (
         is_sm100
+        and not lod_enabled
         and topk_blocks == 16
         and indexer_kv_dtype in ("bf16", "fp8", "fp8_e4m3")
     )
@@ -710,10 +1402,15 @@ class MiniMaxM3Indexer(nn.Module):
         use_flashinfer_msa: bool = False,
     ) -> None:
         super().__init__()
+        config = get_current_vllm_config()
         impl_cls = select_indexer_impl_cls(
             topk_blocks=topk_blocks,
             indexer_kv_dtype=indexer_kv_dtype,
             use_flashinfer_msa=use_flashinfer_msa,
+            lod_enabled=config.attention_config.sparse_lod.is_layer_enabled(
+                prefix,
+                total_layers=config.model_config.hf_text_config.num_hidden_layers,
+            ),
         )
         self.impl = impl_cls(
             num_kv_heads=num_kv_heads,
