@@ -55,6 +55,7 @@ class Gemma4DSparkAttention(Gemma4MTPAttention):
         layer_config = config.per_layer_config[layer_idx]
         head_dim = layer_config.head_dim
         num_kv_heads = layer_config.num_key_value_heads
+        causal = _dflash_layer_causal(config, layer_idx)
         super().__init__(
             config=config,
             hidden_size=config.hidden_size,
@@ -65,9 +66,10 @@ class Gemma4DSparkAttention(Gemma4MTPAttention):
             cache_config=cache_config,
             quant_config=quant_config,
             attn_logits_soft_cap=getattr(config, "attn_logit_softcapping", None),
+            causal=causal,
             prefix=prefix,
         )
-        self.causal = _dflash_layer_causal(config, layer_idx)
+        self.causal = causal
         self.kv_size = self.num_kv_heads * self.head_dim
         attn_bias = getattr(config, "attention_bias", False)
         self.k_proj = ColumnParallelLinear(
