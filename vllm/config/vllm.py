@@ -3492,6 +3492,11 @@ class VllmConfig:
                 "it sizes the KV cache from measured memory, which "
                 "num_gpu_blocks_override overrides"
             )
+        elif cache_config.enable_independent_attention_pools:
+            unsupported = (
+                "independent attention pools size multiple disjoint pools "
+                "proportionally rather than growing one shared pool"
+            )
         elif self.parallel_config.enable_elastic_ep:
             unsupported = (
                 "elastic EP scale-up skips warmup and reuses the profiled KV "

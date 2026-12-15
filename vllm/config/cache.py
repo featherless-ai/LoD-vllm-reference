@@ -308,6 +308,16 @@ class CacheConfig:
     mamba_block_size: int | None = Field(default=None, gt=0)
     """Size of a contiguous cache block in number of tokens for mamba cache.
     Can be set only when prefix caching is enabled."""
+    enable_independent_attention_pools: bool = False
+    """Opt in to disjoint, demand-sized KV cache pools per compatible layer group.
+
+    Keeps the requested token block size without equalizing or padding physical
+    page bytes across groups. Requires the hybrid manager and LBHNC; unsupported
+    cache types fail closed.
+    """
+    independent_pool_swa_ratio_pct: int = Field(default=0, ge=0, le=100)
+    """Minimum sliding-window pool capacity floor as a percentage (0-100) of the
+    largest pool's usable block count when independent attention pools are enabled."""
     mamba_cache_dtype: MambaDType = "auto"
     """The data type to use for the Mamba cache (both the conv as well as the
     ssm state). If set to 'auto', the data type will be inferred from the model
@@ -455,6 +465,7 @@ class CacheConfig:
             "swa_bounded_replay",
             # Runtime memory allocation strategy, not graph structure.
             "enable_extensible_kv_cache",
+            "independent_pool_swa_ratio_pct",
         }
 
         return get_compile_factors(self, ignored_factors)

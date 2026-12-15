@@ -1021,9 +1021,15 @@ def copy_kv_cache_blocks_inplace(
     kv_caches: Iterable[torch.Tensor],
     num_blocks: int,
     kv_cache_block_copies: Sequence[KVCacheBlockCopy],
+    kv_cache_config: KVCacheConfig | None = None,
 ) -> None:
     if not kv_cache_block_copies:
         return
+
+    if kv_cache_config is not None and kv_cache_config.independent_attention_pools:
+        raise ValueError(
+            "Independent attention pools do not support unqualified block copies"
+        )
 
     indices_np = np.array(kv_cache_block_copies, dtype=np.int64)
     block_views: list[torch.Tensor] = []

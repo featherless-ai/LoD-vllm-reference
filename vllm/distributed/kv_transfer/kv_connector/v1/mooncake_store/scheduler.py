@@ -26,9 +26,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.core.attention_pools import AttentionBlockPools
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import (
+    KVCacheBlock,
     is_mamba_group,
     is_mamba_prefix_caching_group,
     resolve_kv_cache_block_sizes,
@@ -179,11 +181,11 @@ class MooncakeStoreScheduler:
             )
             self.enable_partial_hash_hits = self._store_coord.enable_partial_hash_hits
 
-        self._gpu_block_pool: BlockPool | None = None
+        self._gpu_block_pool: BlockPool | AttentionBlockPools | None = None
         self._num_workers = vllm_config.parallel_config.world_size
         self._next_store_job_id = 0
-        # store_job_id -> (referenced block ids, ranks yet to report completion)
-        self._pinned_saves: dict[int, tuple[list[int], int]] = {}
+        # store_job_id -> (references, ranks yet to report completion)
+        self._pinned_saves: dict[int, tuple[list[int] | list[KVCacheBlock], int]] = {}
 
         # Per-request state
         self.load_specs: dict[str, LoadSpec] = {}  # to be loaded
@@ -198,7 +200,9 @@ class MooncakeStoreScheduler:
         self._finished_partial_tail_metas: dict[str, ReqMeta] = {}
         self._finished_lookahead_metas: dict[str, ReqMeta] = {}
 
-    def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
+    def bind_gpu_block_pool(
+        self, gpu_block_pool: BlockPool | AttentionBlockPools
+    ) -> None:
         self._gpu_block_pool = gpu_block_pool
 
     def _lookup_align(self) -> int:
@@ -543,6 +547,11 @@ class MooncakeStoreScheduler:
         pool = self._gpu_block_pool
         coord = self._store_coord
         assert coord is not None
+        independent = getattr(
+            getattr(self, "kv_cache_config", None),
+            "independent_attention_pools",
+            False,
+        )
         block_sizes = [g.block_size for g in coord.kv_cache_groups]
         for req_meta in requests:
             if not req_meta.can_save:
@@ -573,6 +582,26 @@ class MooncakeStoreScheduler:
                 )
             req_meta.store_job_id = store_job_id = self._next_store_job_id
             self._next_store_job_id += 1
+            if independent:
+                assert not req_meta.boundary_puts, (
+                    "Independent attention pools do not support boundary-state puts"
+                )
+                assert len(req_meta.block_ids) == len(self._store_group_ids)
+                blocks = list(
+                    {
+                        id(block): block
+                        for global_gid, group in zip(
+                            self._store_group_ids, req_meta.block_ids
+                        )
+                        for block_id in group
+                        if block_id != NULL_BLOCK_ID
+                        for block in [pool.group_pools[global_gid].blocks[block_id]]
+                    }.values()
+                )
+                if blocks:
+                    self._pinned_saves[store_job_id] = (blocks, self._num_workers)
+                    pool.touch(blocks)
+                continue
             block_ids = [put.block_id for put in req_meta.boundary_puts or []]
             assert NULL_BLOCK_ID not in block_ids, (
                 "A null block cannot back a boundary put"
@@ -646,6 +675,11 @@ class MooncakeStoreScheduler:
         """Queue and pin a finish-time tail for the next connector step."""
         if self.kv_role == "kv_consumer" or not partial_tail_offloads:
             return False
+        assert not getattr(
+            getattr(self, "kv_cache_config", None),
+            "independent_attention_pools",
+            False,
+        ), "Independent attention pools do not support boundary-state offloads"
         tracker = self._request_trackers.get(request.request_id)
         if tracker is None or not any(block_ids):
             return False
@@ -807,7 +841,14 @@ class MooncakeStoreScheduler:
             )
             del self._pinned_saves[store_job_id]
             # Tail-first, as elsewhere, so the shared prefix is evicted last.
-            pool.free_blocks(pool.blocks[bid] for bid in reversed(block_ids))
+            if getattr(
+                getattr(self, "kv_cache_config", None),
+                "independent_attention_pools",
+                False,
+            ):
+                pool.free_blocks(reversed(block_ids))
+            else:
+                pool.free_blocks(pool.blocks[bid] for bid in reversed(block_ids))
 
     def has_pending_push_work(self) -> bool:
         """Keep the engine stepping while any store job still holds block refs.

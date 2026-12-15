@@ -124,21 +124,35 @@ class KVCacheCoordinator(ABC):
             self.retention_interval, self.scheduler_block_size, kv_cache_config
         )
 
-        self.block_pool = BlockPool(
-            num_gpu_blocks=kv_cache_config.num_blocks,
-            enable_caching=enable_caching,
-            hash_block_size=hash_block_size,
-            enable_kv_cache_events=enable_kv_cache_events,
-            metrics_collector=metrics_collector,
-            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
-        )
+        if kv_cache_config.independent_attention_pools:
+            from vllm.v1.core.attention_pools import AttentionBlockPools
+
+            self.block_pool = AttentionBlockPools(
+                kv_cache_config,
+                enable_caching=enable_caching,
+                hash_block_size=hash_block_size,
+                enable_kv_cache_events=enable_kv_cache_events,
+                metrics_collector=metrics_collector,
+                num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+            )
+            self.group_pools = self.block_pool.group_pools
+        else:
+            self.block_pool = BlockPool(
+                num_gpu_blocks=kv_cache_config.num_blocks,
+                enable_caching=enable_caching,
+                hash_block_size=hash_block_size,
+                enable_kv_cache_events=enable_kv_cache_events,
+                metrics_collector=metrics_collector,
+                num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+            )
+            self.group_pools = [self.block_pool] * len(kv_cache_config.kv_cache_groups)
 
         self.single_type_managers = tuple(
             create_single_type_manager(
                 kv_cache_group,
                 max_in_flight_tokens=max_in_flight_tokens,
                 max_model_len=max_model_len,
-                block_pool=self.block_pool,
+                block_pool=self.group_pools[i],
                 enable_caching=enable_caching,
                 kv_cache_group_id=i,
                 dcp_world_size=dcp_world_size,
@@ -195,7 +209,9 @@ class KVCacheCoordinator(ABC):
 
         """
         num_blocks_to_allocate = 0
+        pool_needs: dict[int, int] = {}
         for i, manager in enumerate(self.single_type_managers):
+            before = num_blocks_to_allocate
             if isinstance(manager, CrossAttentionManager):
                 # For cross-attention, we issue a single static allocation
                 # of blocks based on the number of encoder input tokens.
@@ -228,6 +244,8 @@ class KVCacheCoordinator(ABC):
                     )
                     if reservation is not None:
                         num_blocks_to_allocate += reservation
+                        pool_id = id(manager.block_pool)
+                        pool_needs[pool_id] = pool_needs.get(pool_id, 0) + reservation
                         continue
                 num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
                     request_id,
@@ -239,6 +257,16 @@ class KVCacheCoordinator(ABC):
                     apply_admission_cap=apply_admission_cap,
                     prefill_end=prefill_end,
                 )
+            pool_id = id(manager.block_pool)
+            pool_needs[pool_id] = (
+                pool_needs.get(pool_id, 0) + num_blocks_to_allocate - before
+            )
+        if len(pool_needs) > 1 and any(
+            pool_needs.get(id(p), 0) > p.get_num_free_blocks() for p in self.group_pools
+        ):
+            # Preserve the existing admission API: a deficit in any pool must
+            # fail even when the aggregate free count appears sufficient.
+            return self.block_pool.get_num_free_blocks() + 1
         return num_blocks_to_allocate
 
     def allocate_new_computed_blocks(
@@ -766,7 +794,11 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                     block_hashes=block_hashes,
                     max_length=curr_hit_length,
                     kv_cache_group_ids=group_ids,
-                    block_pool=self.single_type_managers[first_group_id].block_pool,
+                    block_pool=(
+                        self.block_pool
+                        if self.kv_cache_config.independent_attention_pools
+                        else self.single_type_managers[first_group_id].block_pool
+                    ),
                     block_size=block_size,
                     manager_config=manager_config,
                     alignment_tokens=self._cache_hit_alignment_tokens,

@@ -1154,6 +1154,18 @@ def get_max_concurrency_for_kv_cache_config(
 
     Host groups use a separate pool; the smaller concurrency limit applies.
     """
+    if kv_cache_config.independent_attention_pools:
+        from vllm.v1.core.attention_pools import demands
+
+        return min(
+            (g.num_blocks - 1) / required
+            for g, required in zip(
+                kv_cache_config.kv_cache_groups,
+                demands(vllm_config, kv_cache_config.kv_cache_groups),
+            )
+            if g.num_blocks is not None
+        )
+
     num_blocks_per_request = 0
     host_blocks_per_request = 0
     for group in kv_cache_config.kv_cache_groups:

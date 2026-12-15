@@ -780,6 +780,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             slot_mapping_enabled=[g.uses_slot_mapping for g in kv_cache_groups],
             dcp_sharded=[g.dcp_sharded for g in kv_cache_groups],
             sliding_window_reach=[g.sliding_window_reach for g in kv_cache_groups],
+            protect_null_blocks=kv_cache_config.independent_attention_pools,
             cp_size=self.dcp_size,
             cp_rank=self.dcp_rank,
             cp_interleave=self.cp_interleave,
@@ -1404,6 +1405,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.kv_caches,
                 self.kv_cache_config.num_blocks,
                 scheduler_output.kv_cache_block_copies,
+                self.kv_cache_config,
             )
 
     def gather_batch_req_state(

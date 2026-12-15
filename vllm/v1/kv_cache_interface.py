@@ -814,6 +814,10 @@ class KVCacheGroup:
     # source group after a connector load.
     enable_kv_transfer: bool = True
     role: KVCacheGroupRole = KVCacheGroupRole.DEFAULT
+    # Explicit draft-model ownership, keeping draft pools disjoint from target.
+    is_draft: bool = False
+    # None retains the global shared-pool capacity; set per-group for IAP.
+    num_blocks: int | None = None
     # The whole group's distinct specs, set on a group projected onto a
     # pipeline stage.
     unprojected_specs: tuple[KVCacheSpec, ...] = field(default=(), compare=False)
@@ -929,7 +933,7 @@ def prefix_lookup_groups(
     for i, g in enumerate(groups):
         if not g.prefix_cacheable:
             continue
-        key = (g.manager_config, g.block_size, g.dcp_sharded)
+        key = (g.manager_config, g.block_size, g.dcp_sharded, g.is_draft)
         lookup = lookups.setdefault(
             key, PrefixLookupGroup(g.manager_config, g.block_size, [])
         )
@@ -986,6 +990,9 @@ class KVCacheConfig:
     """The KV cache of every pipeline stage, by PP rank, resolved by the engine
     core so that both halves of a KV connector see every stage."""
 
+    independent_attention_pools: bool = False
+    """Each group index identifies a disjoint pool with its own `num_blocks`."""
+
     needs_kv_cache_zeroing: bool = field(init=False)
     """Whether newly allocated attention blocks must be zeroed before use.
 
@@ -993,7 +1000,9 @@ class KVCacheConfig:
     """
 
     def __post_init__(self) -> None:
-        self.needs_kv_cache_zeroing = (
+        # Independent attention pools own fixed, disjoint backing regions and
+        # never cross-recycle pages across Mamba or mixed-precision groups.
+        self.needs_kv_cache_zeroing = not self.independent_attention_pools and (
             self.has_mamba_layers or self.has_mixed_precision_kv_cache
         )
 
@@ -1064,12 +1073,18 @@ class KVCacheConfig:
 
         Block IDs are unique within a pool, not across pools.
         """
+        if self.independent_attention_pools:
+            return tuple(range(1, len(self.kv_cache_groups) + 1))
         return tuple(int(group.host_resident) for group in self.kv_cache_groups)
 
     def pool_num_blocks(self, pool_id: int) -> int:
         """Number of blocks in pool `pool_id`, null block included."""
         if pool_id == 0:
             return self.num_blocks
+        if self.independent_attention_pools:
+            group = self.kv_cache_groups[pool_id - 1]
+            assert group.num_blocks is not None
+            return group.num_blocks
         assert self.hisparse_host_num_blocks is not None
         return self.hisparse_host_num_blocks
 
@@ -1083,6 +1098,12 @@ class KVCacheConfig:
 
     def num_blocks_of(self, tensor: KVCacheTensor) -> int:
         """Number of blocks addressable by the pool backing `tensor`."""
+        if self.independent_attention_pools:
+            first_layer = tensor.layers[0]
+            for group_id, group in enumerate(self.kv_cache_groups):
+                if first_layer in group.kv_cache_specs:
+                    return self.pool_num_blocks(group_id + 1)
+            raise KeyError(f"Layer {first_layer!r} not found in any KV cache group")
         return self.pool_num_blocks(int(tensor.host_resident))
 
     @property

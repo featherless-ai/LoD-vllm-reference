@@ -818,6 +818,10 @@ class EngineArgs:
     mamba_ssm_cache_dtype: MambaDType = CacheConfig.mamba_ssm_cache_dtype
     mamba_block_size: int | None = get_field(CacheConfig, "mamba_block_size")
     prefix_match_unit: int | None = get_field(CacheConfig, "prefix_match_unit")
+    enable_independent_attention_pools: bool = (
+        CacheConfig.enable_independent_attention_pools
+    )
+    independent_pool_swa_ratio_pct: int = CacheConfig.independent_pool_swa_ratio_pct
     enable_mamba_shared_prefix_checkpoint: bool = (
         CacheConfig.enable_mamba_shared_prefix_checkpoint
     )
@@ -1452,6 +1456,14 @@ class EngineArgs:
         )
         cache_group.add_argument(
             "--prefix-match-unit", **cache_kwargs["prefix_match_unit"]
+        )
+        cache_group.add_argument(
+            "--enable-independent-attention-pools",
+            **cache_kwargs["enable_independent_attention_pools"],
+        )
+        cache_group.add_argument(
+            "--independent-pool-swa-ratio-pct",
+            **cache_kwargs["independent_pool_swa_ratio_pct"],
         )
         cache_group.add_argument(
             "--enable-mamba-shared-prefix-checkpoint",
@@ -2374,6 +2386,10 @@ class EngineArgs:
             mamba_ssm_cache_dtype=self.mamba_ssm_cache_dtype,
             mamba_block_size=self.mamba_block_size,
             prefix_match_unit=self.prefix_match_unit,
+            enable_independent_attention_pools=(
+                self.enable_independent_attention_pools
+            ),
+            independent_pool_swa_ratio_pct=self.independent_pool_swa_ratio_pct,
             enable_mamba_shared_prefix_checkpoint=(
                 self.enable_mamba_shared_prefix_checkpoint
             ),

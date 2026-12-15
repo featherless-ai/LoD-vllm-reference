@@ -1152,12 +1152,9 @@ class Platform:
 
         # Get kernel block alignment from the backend's supported sizes
         with set_current_vllm_config(vllm_config):
-            kernel_block_alignment_size = max(
-                min(
-                    s.base if isinstance(s, MultipleOf) else s
-                    for s in backend_cls.get_supported_kernel_block_sizes()
-                ),
-                cache_config.block_size,
+            min_kernel_align = min(
+                s.base if isinstance(s, MultipleOf) else s
+                for s in backend_cls.get_supported_kernel_block_sizes()
             )
             # Also a multiple of every backend's smallest kernel block.
             backend_block_alignment = lcm(
@@ -1172,7 +1169,11 @@ class Platform:
                 # number of kernel blocks to be aligned to 128 / kernel_block_size.
                 # For hybrid MLA/Mamba models, make the manager block size a
                 # multiple of 128 so split kernel blocks keep that invariant.
-                kernel_block_alignment_size = max(kernel_block_alignment_size, 128)
+                min_kernel_align = max(min_kernel_align, 128)
+            kernel_block_alignment_size = max(
+                min_kernel_align,
+                cache_config.block_size,
+            )
         checkpoint_alignment = 1
         if cache_config.enable_prefix_caching:
             # Internal prefill checkpoints land on block boundaries.
@@ -1182,6 +1183,22 @@ class Platform:
             kernel_block_alignment_size = lcm(
                 kernel_block_alignment_size, checkpoint_alignment
             )
+
+        if cache_config.enable_independent_attention_pools:
+            # Independent pools allocate disjoint regions for Mamba and
+            # attention groups, so Mamba state size never inflates attention
+            # block_size or requires page padding.
+            required_align = lcm(
+                min_kernel_align, backend_block_alignment, checkpoint_alignment
+            )
+            if cache_config.block_size % required_align:
+                raise ValueError(
+                    f"Independent block size must be divisible by {required_align}"
+                )
+            if cache_config.enable_prefix_caching:
+                cache_config.mamba_block_size = cache_config.block_size
+            cache_config.mamba_page_size_padded = None
+            return
 
         # Models that pack every layer's page into one block row (BLHNC) size
         # the row themselves; no page is padded then.

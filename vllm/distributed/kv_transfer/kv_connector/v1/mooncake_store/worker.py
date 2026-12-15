@@ -12,7 +12,9 @@ and MooncakeDistributedStore integration.
 
 import dataclasses
 import functools
+import hashlib
 import itertools
+import json
 import math
 import os
 import queue
@@ -29,7 +31,12 @@ import torch
 import zmq
 
 import vllm.envs as envs
-from vllm.config import ModelConfig, VllmConfig, get_layers_from_vllm_config
+from vllm.config import (
+    CacheConfig,
+    ModelConfig,
+    VllmConfig,
+    get_layers_from_vllm_config,
+)
 from vllm.config.utils import hash_config, hash_factors
 from vllm.distributed import (
     get_dcp_group,
@@ -159,6 +166,70 @@ def _draft_layer_names(vllm_config: VllmConfig) -> frozenset[str]:
         AttentionLayerBase,  # type: ignore[type-abstract]
     )
     return frozenset(name for name, layer in layers.items() if layer.is_draft_layer)
+
+
+def _attention_pools_namespace(
+    cache: CacheConfig,
+    model_config: Any,
+    tp_size: int,
+    groups: Sequence[KVCacheGroup],
+    speculative_config: Any,
+) -> str:
+    """Isolate attention-pool payloads without encoding local pool capacity."""
+    if not getattr(cache, "enable_independent_attention_pools", False):
+        return ""
+    draft = getattr(speculative_config, "draft_model_config", None)
+
+    def model_identity(model: Any) -> dict[str, Any]:
+        hf = getattr(model, "hf_config", None)
+        return {
+            "model": getattr(model, "model", None),
+            "revision": getattr(model, "revision", None),
+            "code_revision": getattr(model, "code_revision", None),
+            "dtype": str(getattr(model, "dtype", None)),
+            "hf_config": hf.to_dict() if hf is not None else None,
+        }
+
+    descriptor = {
+        "layout": "LBHNC",
+        "tp_size": tp_size,
+        "tp_rank_policy": "replicated-mla-rank-local-gqa-v1",
+        "kv_dtype": cache.cache_dtype,
+        "target": model_identity(model_config),
+        "draft": model_identity(draft),
+        "speculation": {
+            name: getattr(speculative_config, name, None)
+            for name in (
+                "model",
+                "revision",
+                "code_revision",
+                "method",
+                "num_speculative_tokens",
+            )
+        },
+        "groups": [
+            {
+                "layers": group.layer_names,
+                "manager": group.manager_cls.__qualname__,
+                "params": dataclasses.asdict(group.manager_config.params)
+                if dataclasses.is_dataclass(group.manager_config.params)
+                else str(group.manager_config.params),
+                "specs": [
+                    {
+                        "type": type(spec).__qualname__,
+                        "spec": dataclasses.asdict(spec),
+                    }
+                    for spec in group.distinct_specs
+                ],
+                "draft": group.is_draft,
+            }
+            for group in groups
+        ],
+    }
+    encoded = json.dumps(
+        descriptor, sort_keys=True, separators=(",", ":"), default=str
+    ).encode()
+    return "@attention-pools-v1-" + hashlib.sha256(encoded).hexdigest()
 
 
 def _decoder_layer_index(layer_name: str) -> int:
@@ -1883,6 +1954,16 @@ class MooncakeStoreWorker:
         store_layer_ranges = self._resolve_store_layer_ranges(
             extra_config, num_layers, stages, store_group_plans
         )
+        store_namespace = (
+            self._store_namespace(rank_local_format) if rank_local_format else ""
+        )
+        store_namespace += _attention_pools_namespace(
+            self.cache_config,
+            model_config,
+            self.tp_size,
+            kv_cache_config.kv_cache_groups,
+            vllm_config.speculative_config,
+        )
         metadata = KeyMetadata(
             model_name=model_config.model.rstrip("/").split("/")[-1],
             tp_rank=self.tp_rank,
@@ -1890,9 +1971,7 @@ class MooncakeStoreWorker:
             dcp_rank=self.dcp_rank,
             layer_range=stages[self.pp_rank],
             cache_prefix=cache_prefix,
-            store_namespace=(
-                self._store_namespace(rank_local_format) if rank_local_format else ""
-            ),
+            store_namespace=store_namespace,
         )
         self.token_dbs = self._build_token_databases(
             metadata,
@@ -2292,6 +2371,16 @@ class MooncakeStoreWorker:
         inner_specs = group.distinct_specs
         if any(isinstance(inner, MambaSpec) for inner in inner_specs):
             return 1
+        if getattr(
+            getattr(self, "cache_config", None),
+            "enable_independent_attention_pools",
+            False,
+        ):
+            return (
+                self.tp_size
+                if any(isinstance(inner, MLAAttentionSpec) for inner in inner_specs)
+                else 1
+            )
         factors = [
             (
                 self.tp_size
@@ -2420,14 +2509,15 @@ class MooncakeStoreWorker:
                     db.store_layout, LayerRangeStoreLayout
                 ):
                     group_tensors = cache_tensors
+                group_num_blocks = group.num_blocks or self.num_blocks
                 if not isinstance(db.store_layout, RankLocalStoreLayout):
                     group_tensors = [
-                        group_kernel_blocks(cache, self.num_blocks)
+                        group_kernel_blocks(cache, group_num_blocks)
                         for cache in group_tensors
                     ]
                 db.store_layout.register_kv_caches(
                     group_tensors,
-                    self.num_blocks,
+                    group_num_blocks,
                     layer_names=[name for name, views in group_views for _ in views],
                 )
 

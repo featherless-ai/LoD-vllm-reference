@@ -146,6 +146,13 @@ class KVCacheManager:
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
     ) -> None:
+        if kv_cache_config.independent_attention_pools and (
+            watermark or enable_mamba_shared_prefix_checkpoint
+        ):
+            raise ValueError(
+                "Independent attention pools reject watermark and "
+                "shared-prefix Mamba checkpoint policies"
+            )
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap
         # collapses to the prior (uncapped) admission behavior. The scheduler

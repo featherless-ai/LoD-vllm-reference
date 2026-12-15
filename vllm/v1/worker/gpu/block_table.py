@@ -48,7 +48,11 @@ class BlockTables:
         slot_mapping_enabled: list[bool] | None = None,
         dcp_sharded: list[bool] | None = None,
         sliding_window_reach: list[int] | None = None,
+        protect_null_blocks: bool = False,
     ):
+        # Independent pools reserve logical block zero. Keep block IDs intact
+        # for native readers, but never expose block 0 slots to KV writers.
+        self.protect_null_blocks = protect_null_blocks
         self.block_sizes = block_sizes
         self.max_num_reqs = max_num_reqs
         self.max_num_batched_tokens = max_num_batched_tokens
@@ -273,6 +277,9 @@ class BlockTables:
             CP_SIZE=self.cp_size,
             CP_INTERLEAVE=self.cp_interleave,
             PAD_ID=PAD_SLOT_ID,
+            PROTECT_NULL_BLOCKS=(
+                self.protect_null_blocks and not self.redirect_writes_to_null_block
+            ),
             TRITON_BLOCK_SIZE=1024,  # type: ignore
         )
         return slot_mappings[:, :num_tokens_padded]
@@ -366,6 +373,7 @@ def _compute_slot_mappings_kernel(
     CP_INTERLEAVE: tl.constexpr,
     PAD_ID: tl.constexpr,
     TRITON_BLOCK_SIZE: tl.constexpr,
+    PROTECT_NULL_BLOCKS: tl.constexpr = False,
 ):
     # kv cache group id
     group_id = tl.program_id(0)
@@ -425,6 +433,10 @@ def _compute_slot_mappings_kernel(
             other=0,
         )
         slot_ids = block_numbers * kv_block_size + block_offsets
+        if PROTECT_NULL_BLOCKS:
+            # Logical block 0 is the null block: skip native KV writes with PAD
+            # rather than overwriting physical block 0.
+            slot_ids = tl.where(block_numbers != 0, slot_ids, PAD_ID)
         if CP_SIZE != 1:
             slot_ids = tl.where(is_local, slot_ids, PAD_ID)
 

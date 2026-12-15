@@ -533,6 +533,11 @@ def get_kv_cache_config_from_groups(
 ) -> KVCacheConfig:
     """Materialize KV cache tensors for `kv_cache_groups` and exactly
     `num_blocks` blocks."""
+    if getattr(vllm_config.cache_config, "enable_independent_attention_pools", False):
+        from vllm.v1.core.attention_pools import profiling_cache
+
+        return profiling_cache(vllm_config, kv_cache_groups, num_blocks)
+
     if len(kv_cache_groups) == 0:
         # Attention free models do not have KV cache.
         # Return num_blocks=1 as BlockPool always needs a null_block.
@@ -954,6 +959,12 @@ def get_kv_cache_groups(
         The generated KVCacheGroups
 
     """
+    if getattr(vllm_config.cache_config, "enable_independent_attention_pools", False):
+        from vllm.v1.core.attention_pools import get_groups
+
+        # Must precede uniform/packed/page-unification and layer-name heuristics.
+        return get_groups(vllm_config, layer_configs)
+
     if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
         unify_hybrid_kv_cache_specs(layer_configs)
 
@@ -1400,6 +1411,33 @@ def get_kv_cache_configs(
         for worker_spec in layer_configs
     ]
 
+    if getattr(vllm_config.cache_config, "enable_independent_attention_pools", False):
+        from vllm.v1.core.attention_pools import plan_cache
+
+        if any(
+            groups != global_kv_cache_groups for groups in projected_groups_per_worker
+        ):
+            raise ValueError(
+                "Independent attention pools require identical groups on every TP rank"
+            )
+        configs = [
+            plan_cache(vllm_config, groups, budget)
+            for groups, budget in zip(projected_groups_per_worker, available_memory)
+        ]
+        reference_slots = min(cfg.num_blocks - 1 for cfg in configs)
+        kv_cache_configs = [
+            plan_cache(vllm_config, groups, budget, reference_slots)
+            for groups, budget in zip(projected_groups_per_worker, available_memory)
+        ]
+        for kv_cache_config in kv_cache_configs:
+            kv_cache_config.kv_tp_replicas = kv_cache_groups_tp_replicas(
+                kv_cache_config.kv_cache_groups,
+                vllm_config.parallel_config.tensor_parallel_size,
+                vllm_config.parallel_config.decode_context_parallel_size,
+            )
+            kv_cache_config.needs_kv_cache_zeroing = False
+        return kv_cache_configs
+
     # If `num_gpu_blocks_override` is set, the cache size that will actually
     # be allocated is decoupled from the profiled `available_memory`. Reflect
     # that in `available_memory` here so auto-fit, the admission check, and
@@ -1592,6 +1630,14 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
         """
         if not vllm_config.model_config.supports_kv_cache_grouping:
             return get_kv_cache_groups(vllm_config, layer_configs)
+        if getattr(
+            vllm_config.cache_config, "enable_independent_attention_pools", False
+        ):
+            raise ValueError(
+                "A model-declared get_kv_cache_groups cannot be combined "
+                "with independent attention pools, which own their own "
+                "KV cache grouping."
+            )
         if vllm_config.attention_config.hisparse_config is not None:
             raise ValueError(
                 "A model-declared get_kv_cache_groups cannot be combined "
@@ -1612,6 +1658,17 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
     ) -> KVCacheConfig:
         """See `KVCacheConfigBuilder.get_kv_cache_config_from_groups`."""
         return get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
+
+    def _get_pool_bytes_per_block(
+        self,
+        vllm_config: VllmConfig,
+        kv_cache_groups: list[KVCacheGroup],
+    ) -> int | None:
+        if getattr(
+            vllm_config.cache_config, "enable_independent_attention_pools", False
+        ):
+            return sum(group.page_size_bytes for group in kv_cache_groups)
+        return None
 
 
 def shrink_kv_cache_configs(
