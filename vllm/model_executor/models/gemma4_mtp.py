@@ -77,11 +77,13 @@ class Gemma4MTPAttention(nn.Module):
         quant_config: QuantizationConfig | None = None,
         attn_logits_soft_cap: float | None = None,
         kv_sharing_target_layer_name: str | None = None,
+        causal: bool = True,
         prefix: str = "",
     ) -> None:
         super().__init__()
         self.config = config
         self.hidden_size = hidden_size
+        self.causal = causal
 
         tp_size = get_tensor_model_parallel_world_size()
         self.total_num_heads = num_heads
